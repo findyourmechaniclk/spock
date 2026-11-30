@@ -1,0 +1,91 @@
+/*-------------------------------------------------------------------------
+ *
+ * spock_create_subscriber.h
+ *		Types shared by spock_create_subscriber.c and manifest.c.
+ *
+ * Include after postgres_fe.h.
+ *
+ *-------------------------------------------------------------------------
+ */
+#ifndef SPOCK_CREATE_SUBSCRIBER_H
+#define SPOCK_CREATE_SUBSCRIBER_H
+
+#if !defined(pg_attribute_printf)
+#define pg_attribute_printf(f,a)
+#endif
+
+/* Name of the join manifest inside the data directory. */
+#define BIDIR_MANIFEST_NAME		"spock_bidirectional_manifest.json"
+
+typedef struct PeerNodeInfo
+{
+	char	   *node_name;
+	char	   *dsn;
+	char	   *slot_name;		/* from spock.spock_gen_slot_name() */
+	char	   *sub_name;		/* "sub_<subscriber>_<peer>" */
+	bool		reverse_sub_created;
+
+	/*
+	 * slot_creation_lsn doubles as the "peer slot created" flag: a non-empty
+	 * value means the slot exists, so no separate boolean is kept.  It is
+	 * persisted to the manifest for --cleanup; peer_marker_lsn below it is
+	 * in-memory only -- it doesn't gate a --cleanup decision, and cutover has
+	 * no cross-invocation resume in v1 (see check_reused_data_dir_is_safe()).
+	 */
+	char	   *slot_creation_lsn;	/* peer's replication slot creation LSN */
+	char	   *peer_marker_lsn;	/* this peer's marker once seen on the
+									 * source */
+} PeerNodeInfo;
+
+typedef struct BidirectionalState
+{
+	bool		enabled;
+	int			num_peers;
+	PeerNodeInfo *peers;
+	int			stall_timeout;	/* default 1800s */
+	int			max_wait;		/* default 0 = unbounded */
+	char	   *source_slot_name;
+	char	   *source_restore_lsn; /* recovery target LSN; consumed by the
+									 * disabled-first catchup sub_create.
+									 * Written to the manifest as a diagnostic
+									 * record of what was used, but never read
+									 * back on a --cleanup reload -- nothing
+									 * needs it restored into memory there */
+	char	   *node_dsn;		/* DSN registered via spock.node_create(); the
+								 * address peers use to connect back to this
+								 * node.  Derived from --subscriber-dsn. */
+	char	   *node_sysid;		/* n3's system_identifier; lets --cleanup
+								 * confirm node_dsn still reaches this node
+								 * before dropping subscriptions there. */
+	bool		source_reverse_sub_created; /* sub_<source>_<n3> created on
+											 * the source -- must be
+											 * persisted, unlike the peer
+											 * progress bits, since it is the
+											 * only way --cleanup knows to
+											 * drop this specific subscription
+											 * on a node that also has other,
+											 * unrelated, legitimate
+											 * subscriptions */
+	bool		join_complete;	/* manifest status "complete": the join
+								 * finished and the node is a live cluster
+								 * member */
+	bool		cleanup_mode;
+	bool		force_cleanup;	/* --force: also remove the data directory on
+								 * --cleanup, not just remote state; required
+								 * for a completed join */
+	char	   *manifest_path;
+} BidirectionalState;
+
+/* spock_create_subscriber.c */
+extern void die(const char *fmt,...)
+			pg_attribute_printf(1, 2);
+extern char *get_connstr(char *connstr, char *dbname);
+
+/* manifest.c */
+extern void write_manifest(BidirectionalState *state, const char *subscriber_name,
+						   const char *dbname, const char *source_dsn);
+extern bool read_manifest(const char *manifest_path, BidirectionalState *state,
+						  char **subscriber_name_out, char **dbname_out,
+						  char **source_dsn_out);
+
+#endif							/* SPOCK_CREATE_SUBSCRIBER_H */
