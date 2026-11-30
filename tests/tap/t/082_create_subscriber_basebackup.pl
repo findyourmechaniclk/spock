@@ -35,7 +35,7 @@ use lib '.';
 use SpockTest qw(create_cluster cross_wire destroy_cluster system_or_bail
                  system_maybe get_test_config scalar_query
                  wait_for_pg_ready wait_for_sub_status
-                 output_plugin_libraries_conf);
+                 output_plugin_libraries_conf track_datadir);
 
 # Source WAL pre-generated before the join, and the allowance on top of the
 # WAL generated during the join: segments recycled by n3's own startup and
@@ -217,6 +217,8 @@ cross_wire(2, ['n1', 'n2'], 'Cross-wire n1 <-> n2 bidirectionally');
 my $n3_port    = $node_ports->[1] + 1;
 my $n3_datadir = '/tmp/tmp_spock_node_2_datadir_061_basebackup';
 my $n3_sidecar = "${n3_datadir}.spock_bidir_pending.json";
+# The joins below start n3 themselves; make sure END stops it if a check dies.
+track_datadir($n3_datadir);
 my $n3_dsn     = "host=$host port=$n3_port dbname=$dbname"
                . " user=$db_user password=$db_password";
 remove_tree($n3_datadir) if -d $n3_datadir;
@@ -307,6 +309,8 @@ like($cmd_out, qr/Running pg_basebackup: .*-X s -c fast/,
      'pg_basebackup requested with streamed WAL and fast checkpoint');
 unlike($cmd_out, qr/(?<!ssl)password=/,
        'the password is not on the pg_basebackup command line or in debug output');
+unlike($cmd_out, qr/ssl_secret_061/,
+       'the sslpassword is not echoed in the debug output');
 like($cmd_out, qr/secret option other than the password/,
      'a secret option that cannot be moved off the command line is warned about');
 
@@ -382,33 +386,48 @@ if ($join_pid == 0) {
 
 my $manifest = "$n3_datadir/spock_bidirectional_manifest.json";
 my $slot_seen = 0;
+my $join_rc;
 for (1 .. 60) {
     if (-f $n3_sidecar || -f $manifest) { $slot_seen = 1; last; }
-    last if waitpid($join_pid, WNOHANG) != 0;
+    if (waitpid($join_pid, WNOHANG) == $join_pid) {
+        # Keep the status: it cannot be collected a second time.
+        $join_rc = ($? & 127) ? 128 + ($? & 127) : ($? >> 8);
+        last;
+    }
     sleep(1);
 }
 
-my $writer_pid = fork();
-die "fork failed: $!" unless defined $writer_pid;
-if ($writer_pid == 0) {
-    setpgrp(0, 0);
-    exec('sh', '-c',
-         "while :; do $pg_bin/psql -q -p $n1_port -d $dbname -c " .
-         "\"INSERT INTO bb_load (pad) SELECT repeat('y', 200) " .
-         "FROM generate_series(1, 5000)\" || exit 1; sleep 1; done")
-        or die "exec failed: $!";
+# A join that already exited never created the slot; there is nothing to load.
+my $writer_pid;
+unless (defined $join_rc) {
+    $writer_pid = fork();
+    die "fork failed: $!" unless defined $writer_pid;
+    if ($writer_pid == 0) {
+        setpgrp(0, 0);
+        exec('sh', '-c',
+             "while :; do $pg_bin/psql -q -p $n1_port -d $dbname -c " .
+             "\"INSERT INTO bb_load (pad) SELECT repeat('y', 200) " .
+             "FROM generate_series(1, 5000)\" || exit 1; sleep 1; done")
+            or die "exec failed: $!";
+    }
 }
 
-my $join_rc;
-for (1 .. $JOIN_TIMEOUT_SEC) {
-    my $w = waitpid($join_pid, WNOHANG);
-    if ($w == $join_pid) { $join_rc = $? >> 8; last; }
-    sleep(1);
+unless (defined $join_rc) {
+    for (1 .. $JOIN_TIMEOUT_SEC) {
+        my $w = waitpid($join_pid, WNOHANG);
+        if ($w == $join_pid) {
+            $join_rc = ($? & 127) ? 128 + ($? & 127) : ($? >> 8);
+            last;
+        }
+        sleep(1);
+    }
 }
 my $elapsed = time() - $t0;
 
-kill('TERM', -$writer_pid);
-waitpid($writer_pid, 0);
+if (defined $writer_pid) {
+    kill('TERM', -$writer_pid);
+    waitpid($writer_pid, 0);
+}
 
 unless (defined $join_rc) {
     kill('KILL', $join_pid);
@@ -456,8 +475,11 @@ ok(!-e "$n3_datadir/pg_replslot/bb_probe_slot",
 # 7-8. Reuse of an existing --pgdata, and the state the new node is left in.
 # The join above is torn down first so n3 can be joined again.
 # =============================================================================
-system_maybe $SCS_BIN, '--bidirectional', '--cleanup', '--force',
-    '--pgdata', $n3_datadir;
+# Keep the recovery records if cleanup fails: they are what a retry needs.
+ok(system_maybe($SCS_BIN, '--bidirectional', '--cleanup', '--force',
+                '--pgdata', $n3_datadir),
+   'the first join is torn down before the reuse cases')
+    or BAIL_OUT("cleanup of $n3_datadir failed; its records were left in place");
 remove_tree($n3_datadir) if -d $n3_datadir;
 unlink($n3_sidecar) if -f $n3_sidecar;
 

@@ -90,11 +90,26 @@ sub spawn_background {
     return $pid;
 }
 
+sub terminate_child {
+    my ($pid) = @_;
+
+    # kill(sig, 0) signals this process's own group, which must never happen
+    return unless defined $pid && $pid > 0;
+    kill('TERM', -$pid);
+    for (1 .. 30) {
+        return if waitpid($pid, WNOHANG) == $pid;
+        sleep(1);
+    }
+    diag("child $pid ignored SIGTERM for 30s; sending KILL to its process group");
+    kill('KILL', -$pid);
+    waitpid($pid, 0);
+}
+
 sub wait_for_pid {
     my ($pid, $timeout) = @_;
     for (1 .. $timeout) {
         my $r = waitpid($pid, WNOHANG);
-        return ($? >> 8) if $r == $pid;
+        return (($? & 127) ? 128 + ($? & 127) : ($? >> 8)) if $r == $pid;
         sleep(1);
     }
     return undef;
@@ -211,7 +226,15 @@ close $conf_fh;
 my $scs_log = "$log_dir/scs_lww.log";
 unlink($scs_log) if -f $scs_log;
 
-my $scs_pid = spawn_background($scs_log,
+# Hold the join right before the coverage barrier: forwarding is certainly
+# still live there, and nothing has been cleared or enabled yet.
+my $paused = "${n3_datadir}.spock_bidir_test_paused";
+my $resume = "${n3_datadir}.spock_bidir_test_resume";
+unlink($paused, $resume);
+
+my $scs_pid = do {
+    local $ENV{SPOCK_CREATE_SUBSCRIBER_TEST_PAUSE_BEFORE} = 'coverage_barrier';
+    spawn_background($scs_log,
     $SCS_BIN,
     '--bidirectional',
     '--pgdata',           $n3_datadir,
@@ -221,7 +244,8 @@ my $scs_pid = spawn_background($scs_log,
     '--postgresql-conf',  $n3_conf,
     '--stall-timeout',    '120',
     '--max-wait',         '600',
-);
+    );
+};
 
 # Forwarding (forward_origins := '{all}' on the catchup subscription) is
 # live from "Creating catchup subscription" (Step 14/15) through the end of
@@ -233,21 +257,29 @@ my $scs_pid = spawn_background($scs_log,
 # may already be satisfied): either way, both conflicting writes below are
 # still guaranteed to reach n3 via forwarding, not via a live direct
 # subscription to n2 (which does not exist yet).
-ok(wait_for_log_pattern($scs_log, qr/Waiting for catchup to the source/, 60),
-   'join reached the catchup wait phase (forwarding is live)')
-    or BAIL_OUT('spock_create_subscriber never reached catchup; see ' . $scs_log);
+my $reached = 0;
+for (1 .. 120) {
+    if (-e $paused) { $reached = 1; last; }
+    last if waitpid($scs_pid, WNOHANG) == $scs_pid;
+    sleep(1);
+}
+ok($reached, 'join paused before the coverage barrier (forwarding is live)')
+    or BAIL_OUT('spock_create_subscriber never reached the barrier; see ' . $scs_log);
 
 # Fire both conflicting UPDATEs as near-simultaneously as two forked OS
-# processes allow, so neither is sequenced through the other via the
+# processes allow, and keep both transactions open for two seconds so that
+# neither commits before the other has made its change, so neither is sequenced through the other via the
 # existing n1<->n2 mesh subscription before the second one commits.
 my $writer1_log = "$log_dir/lww_writer_n1.log";
 my $writer2_log = "$log_dir/lww_writer_n2.log";
 my $w1_pid = spawn_background($writer1_log,
     "$pg_bin/psql", '-X', '-p', $node_ports->[0], '-d', $dbname, '-c',
-    "UPDATE lww_conflict_tbl SET val = 'from_n1', writer = 'n1' WHERE id = 1");
+    "BEGIN; UPDATE lww_conflict_tbl SET val = 'from_n1', writer = 'n1' WHERE id = 1; " .
+    "SELECT pg_sleep(2); COMMIT");
 my $w2_pid = spawn_background($writer2_log,
     "$pg_bin/psql", '-X', '-p', $node_ports->[1], '-d', $dbname, '-c',
-    "UPDATE lww_conflict_tbl SET val = 'from_n2', writer = 'n2' WHERE id = 1");
+    "BEGIN; UPDATE lww_conflict_tbl SET val = 'from_n2', writer = 'n2' WHERE id = 1; " .
+    "SELECT pg_sleep(2); COMMIT");
 
 my $w1_rc = wait_for_pid($w1_pid, 30);
 my $w2_rc = wait_for_pid($w2_pid, 30);
@@ -256,11 +288,38 @@ is($w1_rc, 0, 'conflicting UPDATE from n1 committed')
 is($w2_rc, 0, 'conflicting UPDATE from n2 committed')
     or diag("see $writer2_log");
 
+# While the join is held, n3 has no direct subscription to n2, so n2's
+# write can reach it only through n1's catchup subscription.  Prove that the
+# forwarding path carried both writes before letting the join continue.
+is(scalar_query(3,
+       "SELECT count(*) FROM spock.subscription " .
+       "WHERE sub_name = 'sub_n3_n2' AND sub_enabled"),
+   '0', 'sub_n3_n2 is not enabled while the join is held');
+system_or_bail "$pg_bin/psql", '-X', '-q', '-p', $node_ports->[1], '-d', $dbname, '-c',
+    "INSERT INTO lww_conflict_tbl (id, val, writer) VALUES (2, 'n2_only', 'n2')";
+my $fwd = '';
+for (1 .. 60) {
+    $fwd = scalar_query(3, "SELECT val FROM lww_conflict_tbl WHERE id = 2");
+    last if $fwd eq 'n2_only';
+    sleep(1);
+}
+is($fwd, 'n2_only', "n2's write reached n3 through n1 while sub_n3_n2 was off");
+my $held_val = '';
+for (1 .. 60) {
+    $held_val = scalar_query(3, "SELECT val FROM lww_conflict_tbl WHERE id = 1");
+    last if $held_val =~ /^from_n[12]$/;
+    sleep(1);
+}
+like($held_val, qr/^from_n[12]$/,
+     'a conflicting write reached n3 through the forwarding path');
+
+open(my $rfh, '>', $resume) or die "cannot create $resume: $!";
+close($rfh);
+
 my $scs_rc = wait_for_pid($scs_pid, 780);
 unless (defined $scs_rc) {
     diag("spock_create_subscriber (lww) did not exit within 780s; killing it");
-    kill('TERM', $scs_pid);
-    waitpid($scs_pid, 0);
+    terminate_child($scs_pid);
     $scs_rc = -1;
 }
 is($scs_rc, 0, '--bidirectional exits 0 despite a same-row conflict during catchup')
@@ -302,29 +361,14 @@ my $exc_count_n3 = scalar_query(3, "SELECT count(*) FROM spock.exception_log");
 is($exc_count_n3, '0', 'no exceptions logged on n3 for the resolved conflict');
 
 # =============================================================================
-# Best-effort: confirm the resolution was actually logged (spock.resolutions),
-# not just inferred from the converged value. Not load-bearing for the core
-# assertion above -- resolution logging is an independent code path
-# (spock_conflict.c, spock_save_resolutions) from the value that ends up on
-# disk, so its absence would be a separate, secondary finding.
-my $resolutions_n1 = '0';
-for (1 .. 30) {
-    $resolutions_n1 = scalar_query(1,
-        "SELECT count(*) FROM spock.resolutions WHERE relname = 'lww_conflict_tbl'");
-    last if $resolutions_n1 ne '0';
-    sleep(1);
-}
-if ($resolutions_n1 ne '0') {
-    pass('n1 logged a conflict resolution for lww_conflict_tbl to spock.resolutions');
-    my $conflict_type = scalar_query(1,
-        "SELECT conflict_type FROM spock.resolutions " .
-        "WHERE relname = 'lww_conflict_tbl' ORDER BY id LIMIT 1");
-    like($conflict_type, qr/UPDATE_ORIGIN_DIFFERS/,
-         'logged conflict_type matches a same-row concurrent update');
-} else {
-    diag('no spock.resolutions row found on n1 for lww_conflict_tbl within 30s ' .
-         '(informational only -- not required for this scenario)');
-}
+# spock.resolutions is not usable as evidence here: with save_resolutions on,
+# it stays empty on both n1 and n2 for this same-row UPDATE/UPDATE case, so
+# a check on it can only ever fail or be skipped.  The evidence of a real
+# conflict is the overlap above instead: both transactions stay open for two
+# seconds and commit together, so each node receives the other's change over
+# a row it just updated itself.  Without resolution the two nodes would swap
+# values and stay different; all three ending on one value is what shows the
+# conflict was resolved.
 
 command_ok(
     [ $SCS_BIN, '--bidirectional', '--cleanup', '--force', '--pgdata', $n3_datadir ],

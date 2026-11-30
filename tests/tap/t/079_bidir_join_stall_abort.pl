@@ -111,11 +111,26 @@ sub spawn_background {
     return $pid;
 }
 
+sub terminate_child {
+    my ($pid) = @_;
+
+    # kill(sig, 0) signals this process's own group, which must never happen
+    return unless defined $pid && $pid > 0;
+    kill('TERM', -$pid);
+    for (1 .. 30) {
+        return if waitpid($pid, WNOHANG) == $pid;
+        sleep(1);
+    }
+    diag("child $pid ignored SIGTERM for 30s; sending KILL to its process group");
+    kill('KILL', -$pid);
+    waitpid($pid, 0);
+}
+
 sub wait_for_pid {
     my ($pid, $timeout) = @_;
     for (1 .. $timeout) {
         my $r = waitpid($pid, WNOHANG);
-        return ($? >> 8) if $r == $pid;
+        return (($? & 127) ? 128 + ($? & 127) : ($? >> 8)) if $r == $pid;
         sleep(1);
     }
     return undef;
@@ -218,8 +233,7 @@ sub stop_writer {
         last if defined $still_running && $still_running eq '0';
         sleep(1);
     }
-    kill('TERM', $writer_pid);
-    waitpid($writer_pid, 0);
+    terminate_child($writer_pid);
 }
 
 # =============================================================================
@@ -322,8 +336,7 @@ ok(kill('CONT', $walsender_pid), "SIGCONTed n1's walsender for sub_n3_n1");
 ok(defined $scs_rc, 'spock_create_subscriber exited on its own (watchdog fired)')
     or diag("spock_create_subscriber did not exit within 30s after the freeze; see $scs_log");
 if (!defined $scs_rc) {
-    kill('TERM', $scs_pid);
-    waitpid($scs_pid, 0);
+    terminate_child($scs_pid);
     $scs_rc = -1;
 }
 isnt($scs_rc, 0,
@@ -353,8 +366,7 @@ sub run_scs_capture {
     my $pid = spawn_background($logfile, $SCS_BIN, @args);
     my $rc = wait_for_pid($pid, 60);
     unless (defined $rc) {
-        kill('TERM', $pid);
-        waitpid($pid, 0);
+        terminate_child($pid);
         $rc = -1;
     }
     return $rc;
@@ -422,8 +434,7 @@ my $scs_pid_retry = spawn_background($scs_log_retry,
 my $scs_rc_retry = wait_for_pid($scs_pid_retry, 300);
 unless (defined $scs_rc_retry) {
     diag("spock_create_subscriber (retry) did not exit within 300s; killing it");
-    kill('TERM', $scs_pid_retry);
-    waitpid($scs_pid_retry, 0);
+    terminate_child($scs_pid_retry);
     $scs_rc_retry = -1;
 }
 is($scs_rc_retry, 0, 'fresh --bidirectional retry after the stall abort exits 0')

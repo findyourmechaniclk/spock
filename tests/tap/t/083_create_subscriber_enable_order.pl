@@ -94,6 +94,21 @@ sub run_scs {
     return ($? >> 8, $out);
 }
 
+sub terminate_child {
+    my ($pid) = @_;
+
+    # kill(sig, 0) signals this process's own group, which must never happen
+    return unless defined $pid && $pid > 0;
+    kill('TERM', -$pid);
+    for (1 .. 30) {
+        return if waitpid($pid, WNOHANG) == $pid;
+        sleep(1);
+    }
+    diag("child $pid ignored SIGTERM for 30s; sending KILL to its process group");
+    kill('KILL', -$pid);
+    waitpid($pid, 0);
+}
+
 sub provider_slots {
     return scalar_query(1, "SELECT count(*) FROM pg_replication_slots"
                          . " WHERE slot_type = 'logical' AND plugin = 'spock_output'");
@@ -204,13 +219,15 @@ system_or_bail "$pg_bin/psql", '-q', '-p', $n1_port, '-d', $dbname, '-c',
         open(STDOUT, '>&', $fh) or die $!;
         open(STDERR, '>&', $fh) or die $!;
         $ENV{SPOCK_CREATE_SUBSCRIBER_TEST_PAUSE_BEFORE} = 'subscribe_enable';
+        setpgrp(0, 0);    # own group, so END can stop it if a check dies
         exec($SCS_BIN,
              '--pgdata',          $n2_datadir,
              '--subscriber-name', 'n2',
              '--provider-dsn',    $n1_dsn,
              '--subscriber-dsn',  $n2_dsn,
-             '--postgresql-conf', $n2_conf) or exit(127);
+             '--postgresql-conf', $n2_conf) or POSIX::_exit(127);
     }
+    track_child($cpid);
 
     my $creached = 0;
     for (1 .. 120) {
@@ -228,6 +245,7 @@ system_or_bail "$pg_bin/psql", '-q', '-p', $n1_port, '-d', $dbname, '-c',
         if (waitpid($cpid, WNOHANG) == $cpid) { $crc = $? >> 8; last; }
         sleep(1);
     }
+    terminate_child($cpid) unless defined $crc;
     is($crc, 1, 'SIGTERM makes the utility exit with status 1');
     open my $lf, '<', $clog or die $!;
     local $/;
@@ -252,13 +270,15 @@ if ($pid == 0) {
     open(STDOUT, '>&', $fh) or die $!;
     open(STDERR, '>&', $fh) or die $!;
     $ENV{SPOCK_CREATE_SUBSCRIBER_TEST_PAUSE_BEFORE} = 'subscribe_enable';
+    setpgrp(0, 0);    # own group, so END can stop it if a check dies
     exec($SCS_BIN,
          '--pgdata',          $n2_datadir,
          '--subscriber-name', 'n2',
          '--provider-dsn',    $n1_dsn,
          '--subscriber-dsn',  $n2_dsn,
-         '--postgresql-conf', $n2_conf) or exit(127);
+         '--postgresql-conf', $n2_conf) or POSIX::_exit(127);
 }
+track_child($pid);
 
 my $reached = 0;
 for (1 .. 120) {
@@ -296,6 +316,7 @@ while (time() < $deadline) {
     if ($r == $pid) { $rc = $? >> 8; last; }
     sleep(1);
 }
+terminate_child($pid) unless defined $rc;
 is($rc, 0, 'utility finished successfully') or diag(`tail -30 $scs_log`);
 
 {
@@ -366,6 +387,7 @@ remove_tree($n2_datadir);
         open(STDOUT, '>&', $fh) or die $!;
         open(STDERR, '>&', $fh) or die $!;
         $ENV{SPOCK_CREATE_SUBSCRIBER_TEST_PAUSE_BEFORE} = 'restore_point';
+        setpgrp(0, 0);    # own process group, so the END cleanup reaches its children
         exec($SCS_BIN, '-v',
              '--pgdata',          $n2_datadir,
              '--subscriber-name', 'n2',
@@ -398,9 +420,10 @@ remove_tree($n2_datadir);
     my $p2rc;
     for (1 .. 180) {
         my $r = waitpid($p2pid, WNOHANG);
-        if ($r == $p2pid) { $p2rc = $? >> 8; last; }
+        if ($r == $p2pid) { $p2rc = ($? & 127) ? 128 + ($? & 127) : ($? >> 8); last; }
         sleep(1);
     }
+    terminate_child($p2pid) unless defined $p2rc;
     is($p2rc, 0, 'utility finished (the recovery-conf without a final newline did not stop recovery)')
         or diag(`tail -30 $p2log`);
 

@@ -123,7 +123,7 @@ sub wait_for_pid {
     my ($pid, $timeout) = @_;
     for (1 .. $timeout) {
         my $r = waitpid($pid, WNOHANG);
-        return ($? >> 8) if $r == $pid;
+        return (($? & 127) ? 128 + ($? & 127) : ($? >> 8)) if $r == $pid;
         sleep(1);
     }
     return undef;
@@ -345,6 +345,13 @@ start_writer();
 my $barrier_start = wait_for_log_pattern($scs_log,
     qr/Establishing peer coverage barrier/, 120);
 ok(defined $barrier_start, 'coverage barrier phase started')
+    or diag("see $scs_log");
+
+# The utility handles the peers in turn.  Reaching n3's Hop 1 means n2's has
+# already landed, so what is left blocking the join is n3 alone.
+ok(wait_for_log_pattern($scs_log,
+       qr/catch up to peer "n2"\.\.\.\n.*Waiting for the source to catch up to peer "n3"/s, 120),
+   "n2's Hop 1 landed on n1; the join is now waiting on n3")
     or diag("see $scs_log");
 
 # The barrier is now running against a peer whose writes n1 does not have.

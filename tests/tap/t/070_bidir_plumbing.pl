@@ -100,7 +100,7 @@
 
 use strict;
 use warnings;
-use Test::More tests => 121;
+use Test::More tests => 124;
 use File::Path qw(remove_tree);
 use lib '.';
 use SpockTest qw(create_cluster cross_wire destroy_cluster system_or_bail
@@ -426,6 +426,40 @@ ok(!system_maybe($SCS_BIN, '--bidirectional', '--cleanup', '--force',
 ok(log_tail_has(qr/belongs to node "n3", not "not_n3"/, $ls_owner),
    'the refusal names both nodes');
 ok(-f $manifest, 'manifest kept after the refused --cleanup (wrong node)');
+
+# A manifest and a pending record that name different nodes mean the manifest
+# was copied from the source by an interrupted backup; --cleanup must not pick
+# one of them.
+{
+    my $pending = "$n3_datadir.spock_bidir_pending.json";
+    my $mtext = do { local $/; open my $mf, '<', $manifest or die $!; <$mf> };
+
+    # Repeat the first peer so both records list more peers than the parser's
+    # initial array size; reading the second record after the first used to
+    # run past the end of the peer array.
+    (my $padded = $mtext) =~
+      s/(        \{\n            "node_name".*?\n        \})(,?\n)/("$1,\n" x 5) . "$1$2"/se;
+    (my $ptext = $padded) =~ s/("subscriber_name":\s*)"n3"/$1"other_node"/;
+    open my $pf, '>', $pending or die "Cannot write $pending: $!";
+    print $pf $ptext;
+    close $pf;
+    open my $mf2, '>', $manifest or die "Cannot write $manifest: $!";
+    print $mf2 $padded;
+    close $mf2;
+
+    my $ls_mix = log_size();
+    ok(!system_maybe($SCS_BIN, '--bidirectional', '--cleanup', '--force',
+                     '--pgdata', $n3_datadir),
+       '--cleanup refuses a manifest and a pending record of different nodes');
+    ok(log_tail_has(qr/belongs to node "n3" but the pending record .* belongs to "other_node"/,
+                    $ls_mix),
+       'the refusal names both records');
+    ok(-f $manifest, 'manifest kept after the refused --cleanup (mixed records)');
+    unlink $pending;
+    open my $mf3, '>', $manifest or die "Cannot write $manifest: $!";
+    print $mf3 $mtext;
+    close $mf3;
+}
 
 # A completed join is a live cluster member: --cleanup alone must refuse.
 my $ls_21538 = log_size();

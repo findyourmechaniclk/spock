@@ -108,11 +108,26 @@ sub spawn_background {
     return $pid;
 }
 
+sub terminate_child {
+    my ($pid) = @_;
+
+    # kill(sig, 0) signals this process's own group, which must never happen
+    return unless defined $pid && $pid > 0;
+    kill('TERM', -$pid);
+    for (1 .. 30) {
+        return if waitpid($pid, WNOHANG) == $pid;
+        sleep(1);
+    }
+    diag("child $pid ignored SIGTERM for 30s; sending KILL to its process group");
+    kill('KILL', -$pid);
+    waitpid($pid, 0);
+}
+
 sub wait_for_pid {
     my ($pid, $timeout) = @_;
     for (1 .. $timeout) {
         my $r = waitpid($pid, WNOHANG);
-        return ($? >> 8) if $r == $pid;
+        return (($? & 127) ? 128 + ($? & 127) : ($? >> 8)) if $r == $pid;
         sleep(1);
     }
     return undef;
@@ -277,8 +292,7 @@ pass('concurrent writers started on n1 (source) and n2 (peer)');
 my $scs_rc = wait_for_pid($scs_pid, 780);
 unless (defined $scs_rc) {
     diag("spock_create_subscriber did not exit within 780s; killing it");
-    kill('TERM', $scs_pid);
-    waitpid($scs_pid, 0);
+    terminate_child($scs_pid);
     $scs_rc = -1;
 }
 is($scs_rc, 0,
@@ -309,8 +323,7 @@ sub stop_writer {
     my $rc = wait_for_pid($pid, $timeout);
     unless (defined $rc) {
         diag("writer pid $pid did not finish within ${timeout}s; killing it");
-        kill('TERM', $pid);
-        waitpid($pid, 0);
+        terminate_child($pid);
     }
 }
 stop_writer($n1_writer_pid, 120);

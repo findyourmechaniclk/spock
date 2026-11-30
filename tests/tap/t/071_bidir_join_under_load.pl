@@ -204,7 +204,7 @@ sub wait_for_pid {
     my ($pid, $timeout) = @_;
     for (1 .. $timeout) {
         my $r = waitpid($pid, WNOHANG);
-        return ($? >> 8) if $r == $pid;
+        return (($? & 127) ? 128 + ($? & 127) : ($? >> 8)) if $r == $pid;
         sleep(1);
     }
     return undef;
@@ -580,13 +580,20 @@ my $loadgen_pid_2 = spawn_background($loadgen_run_log_2,
 );
 
 my $scs_rc_2 = wait_for_pid($scs_pid_2, 120);
-unless (defined $scs_rc_2) {
+my $scs_2_timed_out = !defined $scs_rc_2;
+if ($scs_2_timed_out) {
     diag("spock_create_subscriber (scenario 2) did not exit within 120s; killing it");
     terminate_child($scs_pid_2);
-    $scs_rc_2 = -1;
 }
-isnt($scs_rc_2, 0,
-     'a broken --extra-basebackup-args makes the base backup fail (under load)');
+# A hang is not the expected failure: it must not count as a nonzero exit.
+ok(!$scs_2_timed_out && $scs_rc_2 > 0 && $scs_rc_2 < 128,
+   'a broken --extra-basebackup-args makes the utility exit with an error '
+   . '(under load), not hang or die by signal');
+{
+    my $log_2 = do { local $/; open my $lf, '<', $scs_log_2 or die "$scs_log_2: $!"; <$lf> };
+    like($log_2, qr/pg_basebackup failed with exit status/,
+         'the failure is the injected pg_basebackup error');
+}
 
 my $slot_after_failed_backup = scalar_query(1,
     "SELECT COUNT(*) FROM pg_replication_slots WHERE slot_name LIKE 'spk_%n3%'");
