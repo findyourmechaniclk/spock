@@ -299,7 +299,7 @@ note('Testing: pg_basebackup is invoked with -X s -c fast');
 my $bb_cmd = qq{"$SCS_BIN" -v -v --bidirectional --pgdata "$n3_datadir" }
            . qq{--subscriber-name n3 }
            . qq{--provider-dsn "$n1_dsn sslpassword=ssl_secret_061" }
-           . qq{--subscriber-dsn "$n3_dsn" }
+           . qq{--subscriber-dsn "$n3_dsn" --postgresql-conf "$n3_conf" }
            . qq{--extra-basebackup-args '--waldir=/nonexistent_061_waldir' 2>&1};
 my $cmd_out = qx{$bb_cmd};
 isnt($? >> 8, 0, 'backup with an unusable --waldir fails');

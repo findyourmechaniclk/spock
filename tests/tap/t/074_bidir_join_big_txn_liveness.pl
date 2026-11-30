@@ -36,7 +36,8 @@ use lib '.';
 use SpockTest qw(create_cluster cross_wire destroy_cluster system_or_bail
                  command_ok system_maybe get_test_config scalar_query
                  psql_or_bail wait_for_pg_ready wait_for_sub_status
-                 output_plugin_libraries_conf);
+                 output_plugin_libraries_conf
+                 track_child track_datadir);
 
 # =============================================================================
 # Locate spock_create_subscriber binary
@@ -82,9 +83,42 @@ sub spawn_background {
         open(STDOUT, '>&', $fh) or die $!;
         open(STDERR, '>&', $fh) or die $!;
         close($fh);
-        exec(@cmd) or exit(127);
+        setpgrp(0, 0);    # own process group, so terminate_child() reaches pg_basebackup too
+        exec(@cmd) or POSIX::_exit(127);
     }
+    track_child($pid);
     return $pid;
+}
+
+# Stop a child started by spawn_background() and its own children (the
+# utility runs pg_basebackup and pg_ctl through system()): TERM the process
+# group, allow a grace period, then KILL it, and always reap.  A bare
+# waitpid() after TERM can block for as long as the backup takes to finish.
+sub terminate_child {
+    my ($pid) = @_;
+    kill('TERM', -$pid);
+    for (1 .. 30) {
+        return if waitpid($pid, WNOHANG) == $pid;
+        sleep(1);
+    }
+    diag("child $pid ignored SIGTERM for 30s; sending KILL to its process group");
+    kill('KILL', -$pid);
+    waitpid($pid, 0);
+}
+
+sub wait_for_log_pattern {
+    my ($logfile, $pattern, $timeout) = @_;
+    for (1 .. $timeout) {
+        if (-f $logfile) {
+            open(my $fh, '<', $logfile) or die "Cannot open $logfile: $!";
+            local $/;
+            my $content = <$fh>;
+            close($fh);
+            return 1 if defined $content && $content =~ $pattern;
+        }
+        sleep(1);
+    }
+    return 0;
 }
 
 sub wait_for_pid {
@@ -153,6 +187,7 @@ ok(wait_for_zero_lag(1, 60), 'replication drained before starting the join')
 # =============================================================================
 my $n3_port     = $node_ports->[1] + 1;
 my $n3_datadir  = '/tmp/tmp_spock_node_2_datadir_bidir_liveness';
+track_datadir($n3_datadir);
 my $n3_pending  = "${n3_datadir}.spock_bidir_pending.json";
 my $n3_manifest = "$n3_datadir/spock_bidirectional_manifest.json";
 my $n3_dsn      = "host=$host port=$n3_port dbname=$dbname"
@@ -208,6 +243,15 @@ ok(wait_for_slot_created($n3_pending, $n3_manifest, 30),
    'source slot created (safe to insert the slow transaction)')
     or BAIL_OUT('spock_create_subscriber never created the source slot; see ' . $scs_log);
 
+# The slot existing does not fix the physical recovery point: a row committed
+# before the restore point is created arrives with the backup and never goes
+# through the slow apply on n3.  Wait for the utility to report that the
+# restore point exists, so the insert lands after it and before the catchup
+# target is taken.
+ok(wait_for_log_pattern($scs_log, qr/Bringing subscriber node to the restore point/, 120),
+   'the restore point exists (safe to insert the slow transaction)')
+    or do { terminate_child($scs_pid); BAIL_OUT('the join never reached its restore point; see ' . $scs_log) };
+
 # Fast on n1 (the replica-only trigger does not fire for n1's own origin
 # insert): a single transaction, all $rows rows, so its origin only
 # advances on n3 once every row has been applied there.
@@ -223,8 +267,7 @@ my $join_start = time();
 my $scs_rc = wait_for_pid($scs_pid, 300);
 unless (defined $scs_rc) {
     diag("spock_create_subscriber did not exit within 300s; killing it");
-    kill('TERM', $scs_pid);
-    waitpid($scs_pid, 0);
+    terminate_child($scs_pid);
     $scs_rc = -1;
 }
 my $join_elapsed = time() - $join_start;

@@ -235,6 +235,8 @@ for my $step (@steps) {
     seek($lfh, $log_before, 0);
     my $join_log = do { local $/; <$lfh> } // '';
     close($lfh);
+    like($join_log, qr/test-injected failure after step "\Q$step\E"/,
+         "the attempt failed at the injected step '$step', not earlier");
     unlike($join_log, qr/could not be stopped/,
            "die() after '$step' reports no failed postgres stop");
     isnt(system("$pg_bin/pg_isready -h $host -p $n3_port -q"), 0,

@@ -38,7 +38,8 @@ use lib '.';
 use SpockTest qw(create_cluster cross_wire destroy_cluster system_or_bail
                  command_ok system_maybe get_test_config scalar_query
                  psql_or_bail wait_for_pg_ready wait_for_sub_status
-                 output_plugin_libraries_conf);
+                 output_plugin_libraries_conf
+                 track_child track_datadir);
 
 # =============================================================================
 # Locate spock_create_subscriber binary
@@ -95,9 +96,27 @@ sub spawn_background {
         open(STDOUT, '>&', $fh) or die $!;
         open(STDERR, '>&', $fh) or die $!;
         close($fh);
-        exec(@cmd) or exit(127);
+        setpgrp(0, 0);    # own process group, so terminate_child() reaches pg_basebackup too
+        exec(@cmd) or POSIX::_exit(127);
     }
+    track_child($pid);
     return $pid;
+}
+
+# Stop a child started by spawn_background() and its own children (the
+# utility runs pg_basebackup and pg_ctl through system()): TERM the process
+# group, allow a grace period, then KILL it, and always reap.  A bare
+# waitpid() after TERM can block for as long as the backup takes to finish.
+sub terminate_child {
+    my ($pid) = @_;
+    kill('TERM', -$pid);
+    for (1 .. 30) {
+        return if waitpid($pid, WNOHANG) == $pid;
+        sleep(1);
+    }
+    diag("child $pid ignored SIGTERM for 30s; sending KILL to its process group");
+    kill('KILL', -$pid);
+    waitpid($pid, 0);
 }
 
 sub wait_for_pid {
@@ -228,6 +247,7 @@ sub start_writer {
 # =============================================================================
 my $n4_port     = $node_ports->[2] + 1;
 my $n4_datadir  = '/tmp/tmp_spock_node_3_datadir_bidir_multipeer';
+track_datadir($n4_datadir);
 my $n4_pending  = "${n4_datadir}.spock_bidir_pending.json";
 my $n4_manifest = "$n4_datadir/spock_bidirectional_manifest.json";
 my $n4_dsn      = "host=$host port=$n4_port dbname=$dbname"
@@ -301,41 +321,64 @@ my $scs_pid = spawn_background($scs_log,
 
 ok(wait_for_slot_created(30), 'source slot created (safe to start the n3 writer)')
     or BAIL_OUT('spock_create_subscriber never created the source slot; see ' . $scs_log);
+
+# Hold n3's changes back from n1 so the barrier has a known, pending peer
+# transaction to wait for, instead of relying on the load happening to
+# outrun n1's apply.  An open transaction holding an exclusive lock on the
+# table blocks sub_n1_n3's apply worker at its first row (the subscription
+# stays enabled; the utility refuses a disabled one), so Hop 1 for n3 cannot
+# land until the lock is released.
+my $lock_pid = spawn_background("$log_dir/lag_peer_lock.log",
+    "$pg_bin/psql", '-X', '-p', $node_ports->[0], '-d', $dbname, '-c',
+    "BEGIN; LOCK TABLE lag_peer_tbl IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(3600)");
+my $locked = 0;
+for (1 .. 30) {
+    $locked = scalar_query(1,
+        "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation " .
+        "WHERE c.relname = 'lag_peer_tbl' AND l.mode = 'AccessExclusiveLock' AND l.granted");
+    last if $locked ne '0';
+    sleep(1);
+}
+isnt($locked, '0', 'n1 holds an exclusive lock on lag_peer_tbl (n3 held back from n1)');
 start_writer();
 
 my $barrier_start = wait_for_log_pattern($scs_log,
-    qr/Establishing peer coverage barrier/, 60);
+    qr/Establishing peer coverage barrier/, 120);
 ok(defined $barrier_start, 'coverage barrier phase started')
     or diag("see $scs_log");
+
+# The barrier is now running against a peer whose writes n1 does not have.
+# It must not cut over while that is so.
+sleep(15);
+is(waitpid($scs_pid, WNOHANG), 0,
+   'the join is still waiting while n3 is held back from n1');
+ok(!wait_for_log_pattern($scs_log, qr/Clearing forwarding on the catchup subscription/, 1),
+   'the join did not cut over while n3 was held back from n1');
+# (n1's own copy of the table cannot be counted while it is locked.)  n3 has
+# committed rows, and n1's apply of them is blocked on the lock.
+my $held_n3 = scalar_query(3, "SELECT COUNT(*) FROM lag_peer_tbl");
+cmp_ok($held_n3, '>', 0, "n3 has committed $held_n3 rows that n1 cannot apply yet")
+    or diag("see $log_dir/lag_peer_writer.log");
+
+system_or_bail "$pg_bin/psql", '-X', '-p', $node_ports->[0], '-d', $dbname, '-c',
+    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity " .
+    "WHERE query LIKE '%pg_sleep(3600)%' AND pid <> pg_backend_pid()";
+terminate_child($lock_pid);
+pass('n1 resumes applying n3 (lock released)');
 
 my $scs_rc = wait_for_pid($scs_pid, 780);
 unless (defined $scs_rc) {
     diag("spock_create_subscriber (multipeer) did not exit within 780s; killing it");
-    kill('TERM', $scs_pid);
-    waitpid($scs_pid, 0);
+    terminate_child($scs_pid);
     $scs_rc = -1;
 }
 is($scs_rc, 0, '--bidirectional (3-peer mesh, one peer lagging) exits 0')
     or diag("see $scs_log and $log_dir/lag_peer_writer.log");
 
-# Sanity check on test validity, not correctness: if this comes back near 0,
-# the load was not actually creating backlog at the moment the barrier ran,
-# and the test below would not be exercising the "wait for a lagging peer"
-# path at all. Loose threshold (this is a coarse, 1s-polling-resolution
-# measurement, not a precise timing assertion) -- the real correctness
-# proof is the n3-vs-n4 data comparison further down, which fails
-# regardless of how long the barrier actually took if it raced ahead.
-my $barrier_end = wait_for_log_pattern($scs_log,
-    qr/Clearing forwarding on the catchup subscription/, 5);
-if (defined $barrier_start && defined $barrier_end) {
-    my $barrier_seconds = $barrier_end - $barrier_start;
-    diag("coverage barrier phase took approximately ${barrier_seconds}s");
-    ok($barrier_seconds >= 2,
-        "coverage barrier took a non-trivial amount of time (${barrier_seconds}s), " .
-        "consistent with genuinely waiting on n3's backlog");
-} else {
-    fail('could not measure coverage barrier duration from ' . $scs_log);
-}
+# The join waited (asserted above, while n1 held the lock) and then went on
+# to cut over once n1 could apply n3's writes again.
+ok(wait_for_log_pattern($scs_log, qr/Clearing forwarding on the catchup subscription/, 5),
+   'the join cut over after n1 could apply n3 again');
 
 ok(wait_for_pg_ready($host, $n4_port, $pg_bin, 30), 'n4 postgres is running');
 ok(wait_for_sub_status(4, 'sub_n4_n1', 'replicating', 30),

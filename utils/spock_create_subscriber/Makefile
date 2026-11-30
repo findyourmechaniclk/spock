@@ -8,6 +8,7 @@ PG_LDFLAGS = -lpq -L$(shell $(PG_CONFIG) --libdir)
 # create symlink to spock_fe.c here
 spock_fe.c: ../../src/spock_fe.c
 	ln -sf $< $@
+EXTRA_CLEAN = spock_fe.c
 OBJS = spock_create_subscriber.o spock_fe.o
 
 # PGXS

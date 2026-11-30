@@ -268,6 +268,8 @@ static void die(const char *fmt,...)
 static void print_msg(VerbosityLevelEnum level, const char *fmt,...)
 			pg_attribute_printf(2, 3);
 static PGresult *debug_exec(PGconn *conn, const char *query);
+static PGresult *debug_exec_sensitive(PGconn *conn, const char *query,
+									  const char *what);
 
 static int	run_pg_ctl(const char *arg);
 static void validate_extra_basebackup_args(const char *args);
@@ -310,6 +312,9 @@ static bool extension_exists(PGconn *conn, const char *extname);
 static void install_extension(PGconn *conn, const char *extname);
 
 static void ensure_trailing_newline(const char *path);
+static void discard_inherited_manifest(const char *dir);
+static bool remove_external_dirs(const char *pgdata);
+static void rollback_prepared_xacts(PGconn *conn);
 static void ensure_output_plugin_libraries_has_spock(const char *data_dir);
 static char *read_postgres_guc(const char *data_dir, const char *name);
 static void check_subscriber_config(const char *data_dir, bool bidirectional);
@@ -342,6 +347,7 @@ static void copy_file(char *fromfile, char *tofile, bool append);
 static char *find_other_exec_or_die(const char *argv0, const char *target);
 static bool postmaster_is_alive(pid_t pid);
 static long get_pgpid(void);
+static void check_connected_to_local_postmaster(PGconn *conn);
 static char **get_database_list(char *databases, int *n_databases);
 static char *generate_restore_point_name(void);
 
@@ -410,6 +416,7 @@ static void establish_peer_coverage_barrier(BidirectionalState *state, PGconn *n
 											const char *source_sub_name, const char *source_slot_name,
 											const char *subscriber_name, const char *dbname,
 											const char *base_prov_connstr,
+											const char *captured_replication_sets,
 											int stall_timeout, int max_wait);
 static void clear_forwarding(PGconn *n3_conn, const char *source_dsn,
 							 const char *source_sub_name, const char *source_slot_name,
@@ -446,7 +453,18 @@ connectdb(const char *connstr)
 {
 	PGconn	   *conn;
 
-	conn = PQconnectdb(connstr);
+	/*
+	 * Have TCP notice a peer that has vanished, so a poll in flight ends with
+	 * a connection error instead of blocking for the kernel's default of
+	 * hours.  The connection string comes last and wins, so anything the user
+	 * set explicitly is kept.
+	 */
+	const char *keywords[] = {"keepalives", "keepalives_idle",
+		"keepalives_interval", "keepalives_count", "tcp_user_timeout",
+	"dbname", NULL};
+	const char *values[] = {"1", "30", "10", "3", "60000", connstr, NULL};
+
+	conn = PQconnectdbParams(keywords, values, 1);
 	if (PQstatus(conn) != CONNECTION_OK)
 		die(_("Connection to database failed: %s, connection string was: %s\n"),
 			PQerrorMessage(conn), redacted_connstr(connstr));
@@ -1554,7 +1572,9 @@ conf_file_last_value(const char *path, const char *key)
  * source's configuration, then --postgresql-conf replaces postgresql.conf and
  * --postgresql-auto-conf is appended to postgresql.auto.conf (which beats
  * postgresql.conf).  An ALTER SYSTEM value on the source stays in effect
- * unless the auto-conf override sets it again.
+ * unless the auto-conf override sets it again.  A value the source took from
+ * its own postgresql.conf is gone if --postgresql-conf does not set it, and
+ * the built-in default applies.
  */
 static char *
 new_node_setting(PGconn *conn, SubscriberCreateContext *ctx, const char *name)
@@ -1563,16 +1583,20 @@ new_node_setting(PGconn *conn, SubscriberCreateContext *ctx, const char *name)
 	PGresult   *res;
 	char	   *val = NULL;
 	char	   *source_val;
+	char	   *boot_val;
 	bool		from_auto;
+	bool		from_conf_file;
 
 	printfPQExpBuffer(query,
-					  "SELECT setting, coalesce(sourcefile, '')"
+					  "SELECT setting, coalesce(sourcefile, ''),"
+					  " coalesce(boot_val, setting)"
 					  " FROM pg_settings WHERE name = '%s'", name);
 	res = debug_exec(conn, query->data);
 	if (PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) != 1)
 		die(_("could not read the setting \"%s\" from the source: %s"),
 			name, PQerrorMessage(conn));
 	source_val = pg_strdup(PQgetvalue(res, 0, 0));
+	boot_val = pg_strdup(PQgetvalue(res, 0, 2));
 	{
 		const char *file = PQgetvalue(res, 0, 1);
 		size_t		len = strlen(file);
@@ -1580,6 +1604,7 @@ new_node_setting(PGconn *conn, SubscriberCreateContext *ctx, const char *name)
 
 		from_auto = len >= strlen(auto_name) &&
 			strcmp(file + len - strlen(auto_name), auto_name) == 0;
+		from_conf_file = len > 0 && !from_auto;
 	}
 	PQclear(res);
 	destroyPQExpBuffer(query);
@@ -1588,6 +1613,17 @@ new_node_setting(PGconn *conn, SubscriberCreateContext *ctx, const char *name)
 		val = conf_file_last_value(ctx->postgresql_auto_conf, name);
 	if (val == NULL && !from_auto && ctx->postgresql_conf)
 		val = conf_file_last_value(ctx->postgresql_conf, name);
+	if (val == NULL && from_conf_file && ctx->postgresql_conf)
+	{
+		/*
+		 * The source set this in its own postgresql.conf, which
+		 * --postgresql-conf replaces; the replacement does not mention it, so
+		 * the new node runs with the built-in default.
+		 */
+		pg_free(source_val);
+		return boot_val;
+	}
+	pg_free(boot_val);
 	if (val == NULL)
 		return source_val;
 	pg_free(source_val);
@@ -1977,8 +2013,8 @@ check_no_native_subscriptions(PGconn *conn)
 							  PQgetvalue(res, i, 0), PQgetvalue(res, i, 1));
 
 		PQclear(res);
-		die(_("--bidirectional requires no enabled native (non-spock) logical "
-			  "subscriptions anywhere on the source instance -- a physical "
+		die(_("the source must have no enabled native (non-spock) logical "
+			  "subscriptions anywhere on its instance -- a physical "
 			  "backup would copy them, and they would start consuming on "
 			  "the new node as an unintended second consumer once "
 			  "promoted: %s\nDisable or drop these subscriptions before "
@@ -1986,6 +2022,12 @@ check_no_native_subscriptions(PGconn *conn)
 	}
 	PQclear(res);
 }
+
+/* How long to wait for a started postmaster to show up in its pid file. */
+#define POSTMASTER_START_WAIT_SECS	60
+
+/* Name of the join manifest inside the data directory. */
+#define BIDIR_MANIFEST_NAME		"spock_bidirectional_manifest.json"
 
 /*
  * Manifest field names, shared between serialize_manifest() and the
@@ -2165,9 +2207,17 @@ write_manifest(BidirectionalState *state, const char *subscriber_name,
 {
 	PQExpBuffer buf = createPQExpBuffer();
 
-	serialize_manifest(state, subscriber_name, dbname, source_dsn, buf);
+	/*
+	 * Record the source connection string with the database this join uses.
+	 * --provider-dsn may omit dbname (--databases names it instead), and
+	 * cleanup connects with this string as it is.
+	 */
+	char	   *dsn = get_connstr((char *) source_dsn, (char *) dbname);
+
+	serialize_manifest(state, subscriber_name, dbname, dsn, buf);
 	durably_replace_manifest(state->manifest_path, buf->data, buf->len);
 
+	pg_free(dsn);
 	destroyPQExpBuffer(buf);
 }
 
@@ -2409,7 +2459,12 @@ read_manifest(const char *manifest_path, BidirectionalState *state,
 	JsonParseErrorType result;
 
 	if (stat(manifest_path, &st) != 0)
-		return false;
+	{
+		if (errno == ENOENT)
+			return false;
+		die(_("could not access manifest file \"%s\": %s"),
+			manifest_path, strerror(errno));
+	}
 
 	content = pg_malloc(st.st_size + 1);
 	f = fopen(manifest_path, "r");
@@ -2464,10 +2519,12 @@ read_manifest(const char *manifest_path, BidirectionalState *state,
 		 * naming the JsonParseErrorType instead.
 		 */
 #if PG_VERSION_NUM >= 170000
-		char	   *detail = json_errdetail(result, lex);
-
-		freeJsonLexContext(lex);
-		die(_("manifest file \"%s\" is malformed: %s"), manifest_path, detail);
+		/*
+		 * The detail string can point into the lexer's own buffer, so report
+		 * it before the lexer is freed (die() does not return).
+		 */
+		die(_("manifest file \"%s\" is malformed: %s"), manifest_path,
+			json_errdetail(result, lex));
 #else
 		die(_("manifest file \"%s\" is malformed (JSON parse error %d)"),
 			manifest_path, (int) result);
@@ -2512,6 +2569,132 @@ stop_postgres_in_data_dir(void)
 	}
 }
 
+static bool
+is_symlink(const char *path)
+{
+	struct stat st;
+
+	return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
+}
+
+/*
+ * Resolve the symlink at "link" into "target".  Only absolute targets are
+ * accepted, so what gets emptied is never relative to an unknown directory.
+ */
+static bool
+absolute_link_target(const char *link, char *target, size_t size)
+{
+	ssize_t		n = readlink(link, target, size - 1);
+
+	if (n <= 0 || target[0] != '/')
+		return false;
+	target[n] = '\0';
+	return true;
+}
+
+/*
+ * Remove the PG_<version>_<catversion> directories of the tablespace
+ * directory "dir", keeping "dir" itself.  Returns false if one remained.
+ */
+static bool
+remove_tablespace_data(const char *dir)
+{
+	char	  **names = pgfnames(dir);
+	bool		ok = true;
+
+	if (names == NULL)
+		return true;			/* nothing to remove, or already gone */
+	for (char **np = names; *np != NULL; np++)
+	{
+		char		sub[MAXPGPATH];
+
+		if (strncmp(*np, "PG_", 3) != 0)
+			continue;
+		snprintf(sub, sizeof(sub), "%s/%s", dir, *np);
+		print_msg(VERBOSITY_NORMAL, _("  removing %s ...\n"), sub);
+		if (!rmtree(sub, true))
+		{
+			print_msg(VERBOSITY_NORMAL,
+					  _("warning: could not remove %s\n"), sub);
+			ok = false;
+		}
+	}
+	pgfnames_cleanup(names);
+	return ok;
+}
+
+/*
+ * rmtree() does not follow symlinks, so the directories a base backup put
+ * outside the data directory (tablespaces, --waldir) would stay populated
+ * and make the next pg_basebackup refuse them as not empty.  Empty them,
+ * leaving the directories themselves, which the user named.  Only content
+ * of a recognizable shape is removed: PG_<version>_<catversion> in a
+ * tablespace, a WAL directory (one holding archive_status).  Returns false
+ * if something was left behind.
+ */
+static bool
+remove_external_dirs(const char *pgdata)
+{
+	char		path[MAXPGPATH];
+	char		link[MAXPGPATH];
+	char		target[MAXPGPATH];
+	char	  **names;
+	bool		ok = true;
+
+	snprintf(path, sizeof(path), "%s/pg_tblspc", pgdata);
+	names = pgfnames(path);
+	for (char **np = names; np != NULL && *np != NULL; np++)
+	{
+		snprintf(link, sizeof(link), "%s/%s", path, *np);
+		if (!is_symlink(link))
+			continue;
+		if (!absolute_link_target(link, target, sizeof(target)))
+		{
+			print_msg(VERBOSITY_NORMAL,
+					  _("warning: cannot resolve tablespace link %s; "
+						"remove its directory manually\n"), link);
+			ok = false;
+			continue;
+		}
+		ok &= remove_tablespace_data(target);
+	}
+	if (names != NULL)
+		pgfnames_cleanup(names);
+
+	snprintf(link, sizeof(link), "%s/pg_wal", pgdata);
+	if (!is_symlink(link))
+		return ok;
+	if (!absolute_link_target(link, target, sizeof(target)))
+	{
+		print_msg(VERBOSITY_NORMAL,
+				  _("warning: cannot resolve the pg_wal link %s; remove "
+					"its directory manually\n"), link);
+		return false;
+	}
+
+	snprintf(path, sizeof(path), "%s/archive_status", target);
+	if (file_exists(path))
+	{
+		print_msg(VERBOSITY_NORMAL,
+				  _("  emptying WAL directory %s ...\n"), target);
+		if (rmtree(target, false))
+			return ok;
+		print_msg(VERBOSITY_NORMAL,
+				  _("warning: could not empty %s\n"), target);
+		return false;
+	}
+
+	/* a missing target is already clean; anything else is not ours */
+	if (file_exists(target))
+	{
+		print_msg(VERBOSITY_NORMAL,
+				  _("warning: %s does not look like a WAL directory; "
+					"not removing it\n"), target);
+		ok = false;
+	}
+	return ok;
+}
+
 /*
  * If data_dir exists, remove it when force is true (stopping postgres in
  * it first, defensively, in case the caller hasn't already); if force is
@@ -2522,6 +2705,8 @@ stop_postgres_in_data_dir(void)
 static bool
 remove_data_dir_if_forced(bool force)
 {
+	bool		external_ok;
+
 	if (data_dir == NULL || !data_dir[0] || !file_exists(data_dir))
 		return true;
 
@@ -2535,6 +2720,9 @@ remove_data_dir_if_forced(bool force)
 
 	stop_postgres_in_data_dir();
 
+	/* the links vanish with the data directory, so do this first */
+	external_ok = remove_external_dirs(data_dir);
+
 	print_msg(VERBOSITY_NORMAL,
 			  _("  removing data directory %s ...\n"), data_dir);
 	if (!rmtree(data_dir, true))
@@ -2545,7 +2733,7 @@ remove_data_dir_if_forced(bool force)
 		return false;
 	}
 
-	return true;
+	return external_ok;
 }
 
 /*
@@ -3173,6 +3361,12 @@ parse_options(int argc, char **argv, SubscriberCreateContext *ctx)
 		{
 			case 'D':
 				data_dir = expand_tilde(pg_strdup(optarg));
+
+				/*
+				 * Paths derived from data_dir (the pending sidecar) must
+				 * land next to it, not inside it, so drop a trailing slash.
+				 */
+				canonicalize_path(data_dir);
 				break;
 			case 'n':
 				ctx->subscriber_name = pg_strdup(optarg);
@@ -3313,7 +3507,7 @@ parse_options(int argc, char **argv, SubscriberCreateContext *ctx)
 	if (ctx->bidir.enabled || ctx->bidir.cleanup_mode)
 	{
 		snprintf(ctx->bidir_manifest_path, MAXPGPATH,
-				 "%s/spock_bidirectional_manifest.json", data_dir);
+				 "%s/" BIDIR_MANIFEST_NAME, data_dir);
 		ctx->bidir.manifest_path = ctx->bidir_manifest_path;
 
 		/*
@@ -3347,6 +3541,11 @@ run_cleanup_mode_if_requested(SubscriberCreateContext *ctx)
 
 	if (read_manifest(ctx->bidir.manifest_path, &ctx->bidir, &sub_name, &db, &src_dsn))
 	{
+		if (ctx->subscriber_name != NULL &&
+			strcmp(ctx->subscriber_name, sub_name) != 0)
+			die(_("manifest %s belongs to node \"%s\", not \"%s\"; refusing "
+				  "to clean up another node's state.\n"),
+				ctx->bidir.manifest_path, sub_name, ctx->subscriber_name);
 		if (ctx->bidir.join_complete && !ctx->bidir.force_cleanup)
 		{
 			fprintf(stderr,
@@ -3683,6 +3882,16 @@ create_replication_slots(SubscriberCreateContext *ctx)
 		ctx->remote_info = get_remote_info(provider_conn);
 
 		/*
+		 * The ordinary path clones the same physical backup, so the clone
+		 * carries the provider's native subscriptions too; once promoted
+		 * they would compete with the provider for its upstream slots.
+		 * pg_subscription is shared, so one check covers the instance.
+		 * (--bidirectional made this check in bidir_preflight().)
+		 */
+		if (!ctx->bidir.enabled && dbnum == 0)
+			check_no_native_subscriptions(provider_conn);
+
+		/*
 		 * --bidirectional: discover peers, verify preconditions, then
 		 * continue into the physical-backup pipeline below using the
 		 * "sub_<subscriber>_<source>" slot naming convention.  Manifest write
@@ -3813,6 +4022,8 @@ catchup_to_restore_point(SubscriberCreateContext *ctx)
 
 	restore_point_name = generate_restore_point_name();
 
+	maybe_test_pause_before("restore_point");
+
 	print_msg(VERBOSITY_NORMAL, _("Creating restore point \"%s\" on remote node ...\n"),
 			  restore_point_name);
 	provider_conn = connectdb(ctx->prov_connstr);
@@ -3827,7 +4038,17 @@ catchup_to_restore_point(SubscriberCreateContext *ctx)
 			  _("Bringing subscriber node to the restore point ...\n"));
 	if (ctx->recovery_conf)
 	{
+		char		auto_conf_path[MAXPGPATH];
+
 		CopyConfFile(ctx->recovery_conf, "postgresql.auto.conf", true);
+
+		/*
+		 * The recovery target lines are appended next; a last line without
+		 * a newline would swallow the first of them (or comment it out).
+		 */
+		snprintf(auto_conf_path, sizeof(auto_conf_path),
+				 "%s/postgresql.auto.conf", data_dir);
+		ensure_trailing_newline(auto_conf_path);
 	}
 	else
 	{
@@ -4030,6 +4251,7 @@ strip_subscriber_catalog(SubscriberCreateContext *ctx)
 				die(_("Subscriber connection string is not valid.\n"));
 
 			subscriber_conn = connectdb(ctx->sub_connstr);
+			check_connected_to_local_postmaster(subscriber_conn);
 			remove_unwanted_data(subscriber_conn);
 			PQfinish(subscriber_conn);
 			subscriber_conn = NULL;
@@ -4100,8 +4322,8 @@ bidir_catchup_phase(SubscriberCreateContext *ctx, const char *db)
 	establish_peer_coverage_barrier(&ctx->bidir, subscriber_conn, ctx->prov_connstr,
 									ctx->remote_info->node_name, source_sub_name,
 									ctx->bidir.source_slot_name, ctx->subscriber_name, db,
-									ctx->base_prov_connstr, ctx->bidir.stall_timeout,
-									ctx->bidir.max_wait);
+									ctx->base_prov_connstr, ctx->replication_sets,
+									ctx->bidir.stall_timeout, ctx->bidir.max_wait);
 	maybe_test_fail_after("coverage_barrier");
 
 	print_msg(VERBOSITY_NORMAL, _("Clearing forwarding on the catchup subscription...\n"));
@@ -4224,7 +4446,7 @@ restart_with_spock_and_activate(SubscriberCreateContext *ctx)
 											  strlen(ctx->subscriber_name)),
 							  PQescapeLiteral(subscriber_conn, ctx->sub_connstr,
 											  strlen(ctx->sub_connstr)));
-			res = debug_exec(subscriber_conn, nodequery->data);
+			res = debug_exec_sensitive(subscriber_conn, nodequery->data, "spock.node_create");
 			if (PQresultStatus(res) != PGRES_TUPLES_OK)
 			{
 				PQclear(res);
@@ -4613,6 +4835,53 @@ debug_exec(PGconn *conn, const char *query)
 	return res;
 }
 
+/*
+ * Like debug_exec(), for a statement that carries a connection string and so
+ * possibly a password: the debug trace names the statement but does not show
+ * it.
+ */
+static PGresult *
+debug_exec_sensitive(PGconn *conn, const char *query, const char *what)
+{
+	PGresult   *res;
+
+	print_msg(VERBOSITY_DEBUG, _("  > %s (statement not shown: it contains a "
+								 "connection string)\n"), what);
+	res = PQexec(conn, query);
+	if (verbosity >= VERBOSITY_DEBUG)
+		print_msg(VERBOSITY_DEBUG, _("  < %s\n"),
+				  PQresStatus(PQresultStatus(res)));
+	return res;
+}
+
+
+/*
+ * Append str to buf as one shell word, so that a path or connection string
+ * reaches the child process unchanged whatever characters it holds.  (libpq
+ * escaping of a connection string is not shell escaping.)
+ */
+static void
+append_shell_arg(PQExpBuffer buf, const char *str)
+{
+#ifndef WIN32
+	const char *p;
+
+	appendPQExpBufferChar(buf, '\'');
+	for (p = str; *p; p++)
+	{
+		if (*p == '\'')
+			appendPQExpBufferStr(buf, "'\\''");
+		else
+			appendPQExpBufferChar(buf, *p);
+	}
+	appendPQExpBufferChar(buf, '\'');
+#else
+	if (strchr(str, '"') != NULL)
+		die(_("a path or connection string containing a double quote cannot "
+			  "be passed to a child process on this platform\n"));
+	appendPQExpBuffer(buf, "\"%s\"", str);
+#endif
+}
 
 /*
  * Start pg_ctl with given argument(s) - used to start/stop postgres
@@ -4627,7 +4896,9 @@ run_pg_ctl(const char *arg)
 	PQExpBuffer cmd = createPQExpBuffer();
 	char	   *exec_path = find_other_exec_or_die(argv0, "pg_ctl");
 
-	appendPQExpBuffer(cmd, "\"%s\" %s -D \"%s\"", exec_path, arg, data_dir);
+	append_shell_arg(cmd, exec_path);
+	appendPQExpBuffer(cmd, " %s -D ", arg);
+	append_shell_arg(cmd, data_dir);
 
 	/* Run pg_ctl in silent mode unless we run in debug mode. */
 	if (verbosity < VERBOSITY_DEBUG)
@@ -4750,8 +5021,12 @@ run_basebackup(const char *provider_connstr, const char *data_dir,
 				_("WARNING: the provider connection string has a secret option "
 				  "other than the password (e.g. sslpassword); it is visible "
 				  "to other local users in the pg_basebackup command line\n"));
-	appendPQExpBuffer(cmd, "\"%s\" -D \"%s\" -d \"%s\" -X s -c fast -P", exec_path, data_dir,
-					  safe_connstr ? safe_connstr : provider_connstr);
+	append_shell_arg(cmd, exec_path);
+	appendPQExpBufferStr(cmd, " -D ");
+	append_shell_arg(cmd, data_dir);
+	appendPQExpBufferStr(cmd, " -d ");
+	append_shell_arg(cmd, safe_connstr ? safe_connstr : provider_connstr);
+	appendPQExpBufferStr(cmd, " -X s -c fast -P");
 
 	/* Run pg_basebackup in verbose mode if we are running in verbose mode. */
 	if (verbosity >= VERBOSITY_VERBOSE)
@@ -4790,6 +5065,23 @@ run_basebackup(const char *provider_connstr, const char *data_dir,
 		die(_("pg_basebackup exited with signal %d, cannot continue"), WTERMSIG(ret));
 	else
 		die(_("pg_basebackup exited for an unknown reason (system() returned %d)"), ret);
+}
+
+/*
+ * Remove the join manifest a base backup copied from the source, if any.
+ */
+static void
+discard_inherited_manifest(const char *dir)
+{
+	char		path[MAXPGPATH];
+
+	snprintf(path, sizeof(path), "%s/" BIDIR_MANIFEST_NAME, dir);
+	if (unlink(path) == 0)
+		print_msg(VERBOSITY_VERBOSE,
+				  _("Removed the source's own join manifest from the backup.\n"));
+	else if (errno != ENOENT)
+		die(_("could not remove \"%s\" copied from the source: %s\n"),
+			path, strerror(errno));
 }
 
 /*
@@ -4864,8 +5156,10 @@ ensure_output_plugin_libraries_has_spock(const char *data_dir)
 	FILE	   *f;
 	char	   *escaped;
 
-	appendPQExpBuffer(cmd, "\"%s\" -C output_plugin_libraries -D \"%s\" 2>/dev/null",
-					  exec_path, data_dir);
+	append_shell_arg(cmd, exec_path);
+	appendPQExpBufferStr(cmd, " -C output_plugin_libraries -D ");
+	append_shell_arg(cmd, data_dir);
+	appendPQExpBufferStr(cmd, " 2>/dev/null");
 	fp = popen(cmd->data, "r");
 	if (fp == NULL)
 		die(_("could not run \"%s\": %s\n"), cmd->data, strerror(errno));
@@ -4943,8 +5237,10 @@ read_postgres_guc(const char *data_dir, const char *name)
 	char		value[1024];
 	size_t		len;
 
-	appendPQExpBuffer(cmd, "\"%s\" -C %s -D \"%s\" 2>/dev/null",
-					  exec_path, name, data_dir);
+	append_shell_arg(cmd, exec_path);
+	appendPQExpBuffer(cmd, " -C %s -D ", name);
+	append_shell_arg(cmd, data_dir);
+	appendPQExpBufferStr(cmd, " 2>/dev/null");
 	fp = popen(cmd->data, "r");
 	if (fp == NULL)
 		die(_("could not run \"%s\": %s\n"), cmd->data, strerror(errno));
@@ -5030,6 +5326,14 @@ initialize_data_dir(char *data_dir, char *connstr,
 		print_msg(VERBOSITY_NORMAL,
 				  _("Creating base backup of the remote node...\n"));
 		run_basebackup(connstr, data_dir, extra_basebackup_args);
+
+		/*
+		 * If the provider was itself joined with this tool, the backup
+		 * carries the provider's own manifest.  --cleanup trusts a manifest
+		 * in the data directory, so a run that died before writing its own
+		 * would otherwise tear down the provider's subscriptions and slots.
+		 */
+		discard_inherited_manifest(data_dir);
 	}
 
 	if (postgresql_conf)
@@ -5427,6 +5731,58 @@ install_extension(PGconn *conn, const char *extname)
 }
 
 /*
+ * A transaction the source had prepared at the restore point is still
+ * prepared on the clone, and none of its changes are visible there.  When
+ * the source commits it, the transaction reaches this node through logical
+ * replication from the slot (which was created before the restore point),
+ * and the apply worker would block behind the stale prepared copy and its
+ * locks.  Roll the copies back; only this database's are touched, since
+ * ROLLBACK PREPARED must run in the database that prepared them and other
+ * databases are not replicated by this join.
+ */
+static void
+rollback_prepared_xacts(PGconn *conn)
+{
+	PGresult   *res;
+	int			i;
+
+	res = debug_exec(conn,
+					 "SELECT gid FROM pg_prepared_xacts"
+					 " WHERE database = current_database()");
+	if (PQresultStatus(res) != PGRES_TUPLES_OK)
+	{
+		PQclear(res);
+		die(_("could not list prepared transactions on the new node: %s\n"),
+			PQerrorMessage(conn));
+	}
+
+	for (i = 0; i < PQntuples(res); i++)
+	{
+		char	   *gid = PQescapeLiteral(conn, PQgetvalue(res, i, 0),
+										  strlen(PQgetvalue(res, i, 0)));
+		PQExpBuffer cmd = createPQExpBuffer();
+		PGresult   *rb;
+
+		if (gid == NULL)
+			die(_("could not quote a prepared transaction identifier: %s\n"),
+				PQerrorMessage(conn));
+		print_msg(VERBOSITY_NORMAL,
+				  _("Rolling back prepared transaction %s carried in the backup; "
+					"it reaches this node by replication once committed on the "
+					"source.\n"), gid);
+		appendPQExpBuffer(cmd, "ROLLBACK PREPARED %s", gid);
+		rb = debug_exec(conn, cmd->data);
+		if (PQresultStatus(rb) != PGRES_COMMAND_OK)
+			die(_("could not roll back a prepared transaction on the new "
+				  "node: %s\n"), PQerrorMessage(conn));
+		PQclear(rb);
+		destroyPQExpBuffer(cmd);
+		PQfreemem(gid);
+	}
+	PQclear(res);
+}
+
+/*
  * Clean all the data that was copied from remote node but we don't
  * want it here (currently shared security labels and replication identifiers).
  */
@@ -5435,6 +5791,7 @@ remove_unwanted_data(PGconn *conn)
 {
 	PGresult   *res;
 
+	rollback_prepared_xacts(conn);
 	check_no_spock_dependents(conn);
 
 	/*
@@ -5722,6 +6079,8 @@ remove_unwanted_data_bidir(PGconn *conn, CatalogCapture *capture)
 	PGresult   *res;
 
 	(void) capture;				/* must already be populated before this runs */
+
+	rollback_prepared_xacts(conn);
 
 	/*
 	 * Drop all replication origins copied by the basebackup.
@@ -6204,7 +6563,7 @@ create_catchup_subscription(PGconn *subscriber_conn, const char *source_sub_name
 					  PQescapeLiteral(subscriber_conn, source_sub_name, strlen(source_sub_name)),
 					  PQescapeLiteral(subscriber_conn, source_dsn, strlen(source_dsn)),
 					  PQescapeLiteral(subscriber_conn, repsets->data, repsets->len));
-	res = debug_exec(subscriber_conn, query->data);
+	res = debug_exec_sensitive(subscriber_conn, query->data, "spock.sub_create");
 	if (PQresultStatus(res) != PGRES_TUPLES_OK)
 	{
 		PQclear(res);
@@ -6290,7 +6649,8 @@ create_disabled_peer_subscriptions(PGconn *subscriber_conn, PeerNodeInfo *peers,
 		print_msg(VERBOSITY_DEBUG,
 				  _("Creating disabled subscription \"%s\" to peer \"%s\" (dsn "
 					"\"%s\"); its origin will be \"%s\"\n"),
-				  peer->sub_name, peer->node_name, peer->dsn, peer->slot_name);
+				  peer->sub_name, peer->node_name, redacted_connstr(peer->dsn),
+				  peer->slot_name);
 		printfPQExpBuffer(query,
 						  "SELECT spock.sub_create("
 						  "subscription_name := %s, provider_dsn := %s, "
@@ -6301,7 +6661,7 @@ create_disabled_peer_subscriptions(PGconn *subscriber_conn, PeerNodeInfo *peers,
 						  PQescapeLiteral(subscriber_conn, peer->sub_name, strlen(peer->sub_name)),
 						  PQescapeLiteral(subscriber_conn, peer->dsn, strlen(peer->dsn)),
 						  PQescapeLiteral(subscriber_conn, repsets->data, repsets->len));
-		res = debug_exec(subscriber_conn, query->data);
+		res = debug_exec_sensitive(subscriber_conn, query->data, "spock.sub_create");
 		if (PQresultStatus(res) != PGRES_TUPLES_OK)
 		{
 			PQclear(res);
@@ -6647,11 +7007,29 @@ establish_peer_coverage_barrier(BidirectionalState *state, PGconn *n3_conn,
 								const char *source_sub_name, const char *source_slot_name,
 								const char *subscriber_name, const char *dbname,
 								const char *base_prov_connstr,
+								const char *captured_replication_sets,
 								int stall_timeout, int max_wait)
 {
 	PGconn	   *source_conn = connectdb(prov_connstr);
 	char	   *source_cutover_marker;
+	char	   *current_sets;
 	int			i;
+
+	/*
+	 * The new node's subscriptions select the sets captured before the
+	 * backup.  If the source's own subscriptions select others now, the
+	 * equivalence check below would compare the new selection while the new
+	 * node still filters by the old one, and a change published only by an
+	 * added set would reach the source but never the new node.  Catchup has
+	 * already skipped data by now, so do not adjust: abort.
+	 */
+	current_sets = get_source_mesh_replication_sets(source_conn);
+	if (strcmp(current_sets, captured_replication_sets) != 0)
+		die(_("the replication sets selected by the source's subscriptions "
+			  "changed during the join (was {%s}, now {%s}); run --cleanup "
+			  "and start over\n"),
+			captured_replication_sets, current_sets);
+	pg_free(current_sets);
 
 	print_msg(VERBOSITY_NORMAL,
 			  _("Re-verifying replication-set and schema equivalence before "
@@ -7033,7 +7411,7 @@ create_subscription_on_conn(PGconn *conn, const char *sub_name,
 					  PQescapeLiteral(conn, sub_name, strlen(sub_name)),
 					  PQescapeLiteral(conn, provider_dsn, strlen(provider_dsn)),
 					  PQescapeLiteral(conn, repsets, strlen(repsets)));
-	res = debug_exec(conn, query->data);
+	res = debug_exec_sensitive(conn, query->data, "spock.sub_create");
 	if (PQresultStatus(res) != PGRES_TUPLES_OK)
 	{
 		PQclear(res);
@@ -7379,7 +7757,7 @@ spock_subscribe(PGconn *conn, char *subscriber_name, char *subscriber_dsn,
 					  PQescapeLiteral(conn, subscriber_name, strlen(subscriber_name)),
 					  PQescapeLiteral(conn, subscriber_dsn, strlen(subscriber_dsn)));
 
-	res = debug_exec(conn, query.data);
+	res = debug_exec_sensitive(conn, query.data, "spock.node_create");
 	if (PQresultStatus(res) != PGRES_TUPLES_OK)
 	{
 		die(_("Could not create local node, status %s: %s\n"),
@@ -7405,7 +7783,7 @@ spock_subscribe(PGconn *conn, char *subscriber_name, char *subscriber_dsn,
 					  PQescapeLiteral(conn, repsets.data, repsets.len),
 					  apply_delay, (force_text_transfer ? "t" : "f"));
 
-	res = debug_exec(conn, query.data);
+	res = debug_exec_sensitive(conn, query.data, "spock.sub_create");
 	if (PQresultStatus(res) != PGRES_TUPLES_OK)
 	{
 		die(_("Could not create subscription, status %s: %s\n"),
@@ -7524,7 +7902,8 @@ get_connstr_dbname(char *connstr)
 	{
 		if (strcmp(conn_opt->keyword, "dbname") == 0)
 		{
-			ret = pstrdup(conn_opt->val);
+			if (conn_opt->val != NULL && conn_opt->val[0] != '\0')
+				ret = pstrdup(conn_opt->val);
 			break;
 		}
 	}
@@ -7777,7 +8156,9 @@ run_pg_resetwal(const char *data_dir)
 	PQExpBuffer cmd = createPQExpBuffer();
 	char	   *exec_path = find_other_exec_or_die(argv0, "pg_resetwal");
 
-	appendPQExpBuffer(cmd, "\"%s\" -D \"%s\"", exec_path, data_dir);
+	append_shell_arg(cmd, exec_path);
+	appendPQExpBufferStr(cmd, " -D ");
+	append_shell_arg(cmd, data_dir);
 
 	print_msg(VERBOSITY_DEBUG, _("Running pg_resetwal: %s.\n"), cmd->data);
 	ret = system(cmd->data);
@@ -7927,14 +8308,27 @@ wait_postmaster_connection(const char *connstr)
 	PGPing		res;
 	long		pmpid = 0;
 
+	time_t		deadline = time(NULL) + POSTMASTER_START_WAIT_SECS;
+
 	print_msg(VERBOSITY_VERBOSE, "Waiting for PostgreSQL to accept connections ...");
 
-	/* First wait for Postmaster to come up. */
+	/*
+	 * First wait for Postmaster to come up.  Callers have already started
+	 * it, and it writes its pid file first thing, so a postmaster that is
+	 * still absent after a generous grace period has died (this is also
+	 * reached when a connection was lost, and --stall-timeout and
+	 * --max-wait are not checked here).
+	 */
 	for (;;)
 	{
 		if ((pmpid = get_pgpid()) != 0 &&
 			postmaster_is_alive((pid_t) pmpid))
 			break;
+
+		if (time(NULL) >= deadline)
+			die(_("PostgreSQL is not running: no live postmaster for \"%s\" "
+				  "after %d seconds; check its log\n"),
+				pid_file, POSTMASTER_START_WAIT_SECS);
 
 		pg_usleep(1000000);		/* 1 sec */
 		die_if_time_to_stop();
@@ -7990,6 +8384,10 @@ wait_primary_connection(const char *connstr, int stall_timeout, int max_wait)
 	char	   *last_lsn = NULL;
 
 	wait_postmaster_connection(connstr);
+
+	/* both clocks start once the server accepts connections */
+	start_time = time(NULL);
+	last_progress_time = start_time;
 
 	print_msg(VERBOSITY_VERBOSE, "Waiting for PostgreSQL to become primary...");
 
@@ -8299,6 +8697,58 @@ postmaster_is_alive(pid_t pid)
 	return false;
 }
 
+/*
+ * Refuse to go on unless conn reaches the postmaster running from our own
+ * data directory.  The clone starts with the source's system identifier, so
+ * that cannot tell the two servers apart; the postmaster start time can: the
+ * pid file records it (line 3), and the server reports its own.  Without this
+ * a --subscriber-dsn that points at the source would have its spock catalog
+ * dropped.
+ */
+static void
+check_connected_to_local_postmaster(PGconn *conn)
+{
+	FILE	   *pidf;
+	char		line[256];
+	long		file_start = -1;
+	int			i;
+	PGresult   *res;
+	long		server_start;
+
+	pidf = fopen(pid_file, "r");
+	if (pidf == NULL)
+		die(_("could not open \"%s\" to verify --subscriber-dsn: %s\n"),
+			pid_file, strerror(errno));
+	for (i = 1; fgets(line, sizeof(line), pidf) != NULL && i <= 3; i++)
+		if (i == 3)
+			file_start = atol(line);
+	fclose(pidf);
+
+	/*
+	 * floor(), not a bare ::bigint, which rounds: the pid file holds whole
+	 * seconds, truncated.
+	 */
+	res = debug_exec(conn, "SELECT floor(extract(epoch FROM pg_postmaster_start_time()))::bigint");
+	if (PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) != 1)
+	{
+		PQclear(res);
+		die(_("could not verify --subscriber-dsn connects to this node: %s\n"),
+			PQerrorMessage(conn));
+	}
+	server_start = atol(PQgetvalue(res, 0, 0));
+	PQclear(res);
+
+	/*
+	 * The pid file's start time and the server's are taken a moment apart in
+	 * postmaster startup, so they can straddle a second boundary.  A server
+	 * that is not this one started at some other time altogether.
+	 */
+	if (file_start <= 0 || labs(server_start - file_start) > 1)
+		die(_("--subscriber-dsn does not connect to the postmaster running "
+			  "from \"%s\"; it may route to the source or another server. "
+			  "Refusing to run catalog operations against it.\n"), data_dir);
+}
+
 static long
 get_pgpid(void)
 {
@@ -8322,26 +8772,38 @@ get_pgpid(void)
 static char **
 get_database_list(char *databases, int *n_databases)
 {
-	char	   *c;
+	const char *c;
 	char	  **result;
+	char	   *copy;
+	char	   *tok;
+	char	   *next;
 	int			num = 1;
 
 	for (c = databases; *c; c++)
 		if (*c == ',')
 			num++;
-	*n_databases = num;
-	result = palloc(num * sizeof(char *));
+	result = palloc0(num * sizeof(char *));
+
+	/* work on a copy so the argument is left intact */
+	copy = pstrdup(databases);
 	num = 0;
-	/* clone the argument so we don't destroy it with strtok */
-	databases = pstrdup(databases);
-	c = strtok(databases, ",");
-	while (c != NULL)
+	for (tok = copy;; tok = next)
 	{
-		result[num] = pstrdup(c);
-		num++;
-		c = strtok(NULL, ",");
+		next = strchr(tok, ',');
+		if (next)
+			*next++ = '\0';
+
+		/* "a," or "a,,b" would otherwise leave entries unset */
+		if (tok[0] == '\0')
+			die(_("--databases contains an empty database name: \"%s\"\n"),
+				databases);
+		result[num++] = pstrdup(tok);
+
+		if (next == NULL)
+			break;
 	}
-	pfree(databases);
+	pfree(copy);
+	*n_databases = num;
 	return result;
 }
 

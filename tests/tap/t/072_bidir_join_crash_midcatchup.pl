@@ -38,7 +38,8 @@ use lib '.';
 use SpockTest qw(create_cluster cross_wire destroy_cluster system_or_bail
                  command_ok system_maybe get_test_config scalar_query
                  psql_or_bail wait_for_pg_ready wait_for_sub_status
-                 output_plugin_libraries_conf);
+                 output_plugin_libraries_conf
+                 track_child track_datadir);
 
 # =============================================================================
 # Locate spock_create_subscriber binary
@@ -95,9 +96,27 @@ sub spawn_background {
         open(STDOUT, '>&', $fh) or die $!;
         open(STDERR, '>&', $fh) or die $!;
         close($fh);
-        exec(@cmd) or exit(127);
+        setpgrp(0, 0);    # own process group, so terminate_child() reaches pg_basebackup too
+        exec(@cmd) or POSIX::_exit(127);
     }
+    track_child($pid);
     return $pid;
+}
+
+# Stop a child started by spawn_background() and its own children (the
+# utility runs pg_basebackup and pg_ctl through system()): TERM the process
+# group, allow a grace period, then KILL it, and always reap.  A bare
+# waitpid() after TERM can block for as long as the backup takes to finish.
+sub terminate_child {
+    my ($pid) = @_;
+    kill('TERM', -$pid);
+    for (1 .. 30) {
+        return if waitpid($pid, WNOHANG) == $pid;
+        sleep(1);
+    }
+    diag("child $pid ignored SIGTERM for 30s; sending KILL to its process group");
+    kill('KILL', -$pid);
+    waitpid($pid, 0);
 }
 
 sub wait_for_pid {
@@ -201,8 +220,7 @@ sub stop_writer {
         last if defined $still_running && $still_running eq '0';
         sleep(1);
     }
-    kill('TERM', $writer_pid);
-    waitpid($writer_pid, 0);
+    terminate_child($writer_pid);
 }
 
 # =============================================================================
@@ -211,6 +229,7 @@ sub stop_writer {
 # =============================================================================
 my $n3_port     = $node_ports->[1] + 1;
 my $n3_datadir  = '/tmp/tmp_spock_node_2_datadir_bidir_crash';
+track_datadir($n3_datadir);
 my $n3_pending  = "${n3_datadir}.spock_bidir_pending.json";
 my $n3_manifest = "$n3_datadir/spock_bidirectional_manifest.json";
 my $n3_dsn      = "host=$host port=$n3_port dbname=$dbname"
@@ -269,13 +288,26 @@ my $scs_pid = spawn_background($scs_log,
     '--max-wait',         '600',
 );
 
+# On a failed wait, stop everything this test started before bailing out: the
+# join (and its children), the server-side writer, and the join's own
+# slot/subscriptions via --cleanup --force.  Otherwise they outlive the test
+# and break the next run.
+sub abort_run {
+    my ($msg) = @_;
+    terminate_child($scs_pid);
+    eval { stop_writer(); 1 };
+    system_maybe($SCS_BIN, '--bidirectional', '--cleanup', '--force',
+                 '--pgdata', $n3_datadir);
+    BAIL_OUT($msg);
+}
+
 ok(wait_for_slot_created(30), 'source slot created (safe to start the writer)')
-    or BAIL_OUT('spock_create_subscriber never created the source slot; see ' . $scs_log);
+    or abort_run('spock_create_subscriber never created the source slot; see ' . $scs_log);
 start_writer();
 
 ok(wait_for_pg_ready($host, $n3_port, $pg_bin, 60),
    'n3 postgres is running (pre-kill)')
-    or BAIL_OUT('n3 postgres never came up; see ' . $scs_log);
+    or abort_run('n3 postgres never came up; see ' . $scs_log);
 
 # Wait until spock_create_subscriber's own log shows it has entered the
 # catchup wait -- sub_n3_n1 exists, is enabled, and wait_for_catchup() is
@@ -291,7 +323,7 @@ ok(wait_for_pg_ready($host, $n3_port, $pg_bin, 60),
 # racing into later phases.
 ok(wait_for_log_pattern($scs_log, qr/Waiting for catchup to the source/, 120),
    'spock_create_subscriber reached the catchup wait phase')
-    or BAIL_OUT('never reached the catchup wait phase; see ' . $scs_log);
+    or abort_run('never reached the catchup wait phase; see ' . $scs_log);
 
 # The harshest interruption: no SIGTERM, no chance to run any cleanup path
 # at all -- a genuine crash, not a graceful stop.
@@ -354,8 +386,7 @@ my $scs_pid_retry = spawn_background($scs_log_retry,
 my $scs_rc_retry = wait_for_pid($scs_pid_retry, 300);
 unless (defined $scs_rc_retry) {
     diag("spock_create_subscriber (retry) did not exit within 300s; killing it");
-    kill('TERM', $scs_pid_retry);
-    waitpid($scs_pid_retry, 0);
+    terminate_child($scs_pid_retry);
     $scs_rc_retry = -1;
 }
 is($scs_rc_retry, 0, 'fresh --bidirectional retry after the crash exits 0')

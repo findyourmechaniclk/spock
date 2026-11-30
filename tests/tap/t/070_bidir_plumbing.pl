@@ -100,12 +100,13 @@
 
 use strict;
 use warnings;
-use Test::More tests => 102;
+use Test::More tests => 121;
 use File::Path qw(remove_tree);
 use lib '.';
 use SpockTest qw(create_cluster cross_wire destroy_cluster system_or_bail
                  command_ok system_maybe get_test_config scalar_query
-                 psql_or_bail wait_for_pg_ready output_plugin_libraries_conf);
+                 psql_or_bail wait_for_pg_ready output_plugin_libraries_conf
+                 track_child track_datadir);
 
 # =============================================================================
 # Locate spock_create_subscriber binary
@@ -129,6 +130,20 @@ pass("spock_create_subscriber binary found");
 create_cluster(2, 'Create bidirectional 2-node cluster');
 
 my $config      = get_test_config();
+
+# The tool's stderr lands in the shared log file (SpockTest.pm redirects every
+# child's stderr there).  Read it back after a negative case to check *why*
+# the run was rejected, not only that it exited nonzero.
+sub log_size { return -s $config->{log_file} // 0; }
+sub log_tail_has {
+    my ($pattern, $since_bytes) = @_;
+    open(my $fh, '<', $config->{log_file}) or return '';
+    seek($fh, $since_bytes, 0);
+    local $/;
+    my $tail = <$fh> // '';
+    close $fh;
+    return $tail =~ $pattern;
+}
 my $node_ports  = $config->{node_ports};
 my $dbname      = $config->{db_name};
 my $host        = $config->{host};
@@ -245,11 +260,16 @@ for (1 .. 15) {
 # =============================================================================
 my $n3_port   = $node_ports->[1] + 1;
 my $n3_datadir = '/tmp/tmp_spock_node_2_datadir_bidir_pr3';
+track_datadir($n3_datadir);
 my $manifest  = "$n3_datadir/spock_bidirectional_manifest.json";
 my $n3_dsn    = "host=$host port=$n3_port dbname=$dbname"
               . " user=$db_user password=$db_password";
 
 remove_tree($n3_datadir) if -d $n3_datadir;
+
+# n3's WAL lives outside its data directory, so cleanup has a link to follow.
+my $n3_waldir = '/tmp/tmp_spock_node_2_waldir_bidir_pr3';
+remove_tree($n3_waldir) if -d $n3_waldir;
 
 # n3's postgresql.conf is copied verbatim from n1 by the basebackup, port and
 # all -- since all nodes run on the same host in this test, n3 must be given
@@ -278,14 +298,18 @@ close $conf_fh;
 command_ok(
     [ $SCS_BIN,
       '--bidirectional',
-      '--pgdata',            $n3_datadir,
+      # trailing slash: the pending sidecar must still land next to the
+      # directory, not inside it (pg_basebackup needs it empty)
+      '--pgdata',            "$n3_datadir/",
       '--subscriber-name',   'n3',
       '--provider-dsn',      $n1_dsn,
       '--subscriber-dsn',    $n3_dsn,
       '--postgresql-conf',   $n3_conf,
+      '--extra-basebackup-args', "--waldir=$n3_waldir",
     ],
-    '--bidirectional exits 0'
+    '--bidirectional exits 0 (trailing slash on --pgdata, separate WAL directory)'
 );
+ok(-l "$n3_datadir/pg_wal", 'n3 WAL directory is outside its data directory');
 
 ok(wait_for_pg_ready($host, $n3_port, $pg_bin, 30), 'n3 postgres is running');
 
@@ -393,10 +417,23 @@ ok($manifest_content =~ /"version":\s*2\b/ &&
    $manifest_content =~ /"status":\s*"complete"/,
    'manifest: version 2, status complete after the join');
 
+# --cleanup trusts the manifest in the data directory, so it must refuse one
+# that belongs to another node (e.g. copied from a source joined by this tool).
+my $ls_owner = log_size();
+ok(!system_maybe($SCS_BIN, '--bidirectional', '--cleanup', '--force',
+                 '--subscriber-name', 'not_n3', '--pgdata', $n3_datadir),
+   '--cleanup refuses a manifest that belongs to another node');
+ok(log_tail_has(qr/belongs to node "n3", not "not_n3"/, $ls_owner),
+   'the refusal names both nodes');
+ok(-f $manifest, 'manifest kept after the refused --cleanup (wrong node)');
+
 # A completed join is a live cluster member: --cleanup alone must refuse.
+my $ls_21538 = log_size();
 ok(!system_maybe($SCS_BIN, '--bidirectional', '--cleanup',
                  '--pgdata', $n3_datadir),
    '--cleanup without --force refuses a completed join');
+ok(log_tail_has(qr/records a completed join/, $ls_21538),
+   'rejected for the expected reason: records a completed join');
 ok(-f $manifest, 'manifest kept after the refused --cleanup');
 is(`$pg_bin/psql -X -p $n3_port -d $dbname -t -A -c "SELECT count(*) > 0 FROM spock.subscription"`,
    "t\n", 'subscriptions on the joined node survive the refused --cleanup');
@@ -510,9 +547,12 @@ is($row_on_n2_from_n3, '1', "n3's post-join write reached the peer via sub_n2_n3
     my $n1_dd = $config->{node_datadirs}->[0];
     system_or_bail "$pg_bin/pg_ctl", 'stop', '-D', $n1_dd, '-m', 'fast';
 
-    ok(!system_maybe($SCS_BIN, '--bidirectional', '--cleanup', '--force',
+    my $ls_27374 = log_size();
+ok(!system_maybe($SCS_BIN, '--bidirectional', '--cleanup', '--force',
                      '--pgdata', $n3_datadir),
        '--cleanup --force exits non-zero when the source is unreachable');
+ok(log_tail_has(qr/cannot connect to source node/, $ls_27374),
+   'rejected for the expected reason: cannot connect to source node');
     ok(-d $n3_datadir,
        'data directory kept after an incomplete --cleanup --force');
     ok(-f $manifest,
@@ -542,6 +582,13 @@ my $source_slot_after = scalar_query(1,
 is($source_slot_after, '0', 'source slot removed from n1 after cleanup');
 
 ok(!-d $n3_datadir, 'n3 data directory removed after cleanup --force');
+{
+    opendir(my $wd, $n3_waldir) or die "cannot open $n3_waldir: $!";
+    my @left = grep { $_ ne '.' && $_ ne '..' } readdir($wd);
+    closedir($wd);
+    ok(-d $n3_waldir && !@left,
+       'cleanup emptied the separate WAL directory') or diag("left: @left");
+}
 ok(!-f $manifest, 'manifest removed after cleanup');
 
 # =============================================================================
@@ -554,13 +601,16 @@ ok(!-f $manifest, 'manifest removed after cleanup');
     system_or_bail "$pg_bin/psql", '-q', '-p', $node_ports->[1], '-d', $dbname,
         '-c', "SELECT pg_create_logical_replication_slot('$peer_slot', 'spock_output')";
 
-    ok(!system_maybe($SCS_BIN, '--bidirectional',
+    my $ls_29440 = log_size();
+ok(!system_maybe($SCS_BIN, '--bidirectional',
           '--pgdata',          $n3_datadir,
           '--subscriber-name', 'n3',
           '--provider-dsn',    $n1_dsn,
           '--subscriber-dsn',  $n3_dsn,
           '--postgresql-conf', $n3_conf),
        'join refuses a pre-existing slot of the peer slot name');
+ok(log_tail_has(qr/replication slot ".*" already exists on "n2"/, $ls_29440),
+   'rejected for the expected reason: already exists on peer');
     system_maybe($SCS_BIN, '--bidirectional', '--cleanup', '--force',
                  '--pgdata', $n3_datadir);
     is(scalar_query(2,
@@ -599,7 +649,9 @@ is($source_slot_after_idempotent_cleanup, '0',
 # state is per-database.
 # =============================================================================
 my $multidb_datadir = '/tmp/tmp_spock_node_2_datadir_bidir_pr3_multidb';
+track_datadir($multidb_datadir);
 remove_tree($multidb_datadir) if -d $multidb_datadir;
+my $ls_31783 = log_size();
 ok(!system_maybe($SCS_BIN,
       '--bidirectional',
       '--pgdata',            $multidb_datadir,
@@ -608,6 +660,38 @@ ok(!system_maybe($SCS_BIN,
       '--subscriber-dsn',    $n3_dsn,
       '--databases',         "$dbname,postgres"),
    '--bidirectional rejects a multi-database request');
+ok(log_tail_has(qr/supports a single database only/, $ls_31783),
+   'rejected for the expected reason: supports a single database only');
+remove_tree($multidb_datadir) if -d $multidb_datadir;
+
+# An empty entry in --databases is rejected, not left as an unset array slot.
+{
+    my $ls_empty = log_size();
+    ok(!system_maybe($SCS_BIN,
+          '--bidirectional',
+          '--pgdata',            $multidb_datadir,
+          '--subscriber-name',   'n3',
+          '--provider-dsn',      $n1_dsn,
+          '--subscriber-dsn',    $n3_dsn,
+          '--databases',         "$dbname,"),
+       '--databases with an empty entry is rejected');
+    ok(log_tail_has(qr/--databases contains an empty database name/, $ls_empty),
+       'the rejection names the empty entry');
+}
+
+# A provider DSN without a dbname gets the intended message, not a crash.
+{
+    my $ls_nodb = log_size();
+    my $rc_nodb = system_maybe($SCS_BIN,
+          '--bidirectional',
+          '--pgdata',            $multidb_datadir,
+          '--subscriber-name',   'n3',
+          '--provider-dsn',      "host=$host port=$node_ports->[0] user=$db_user password=$db_password",
+          '--subscriber-dsn',    $n3_dsn);
+    ok(!$rc_nodb, 'a provider DSN without a database name is rejected');
+    ok(log_tail_has(qr/provider connection string must contain database name/, $ls_nodb),
+       'the rejection asks for a database name');
+}
 remove_tree($multidb_datadir) if -d $multidb_datadir;
 
 # =============================================================================
@@ -617,7 +701,9 @@ remove_tree($multidb_datadir) if -d $multidb_datadir;
 # --max-wait=4294967296 into an accepted, effectively-unbounded wait.
 # =============================================================================
 my $intcheck_datadir = '/tmp/tmp_spock_node_2_datadir_bidir_pr3_intcheck';
+track_datadir($intcheck_datadir);
 remove_tree($intcheck_datadir) if -d $intcheck_datadir;
+my $ls_32929 = log_size();
 ok(!system_maybe($SCS_BIN,
       '--bidirectional',
       '--pgdata',            $intcheck_datadir,
@@ -626,7 +712,10 @@ ok(!system_maybe($SCS_BIN,
       '--subscriber-dsn',    $n3_dsn,
       '--max-wait',          '4294967296'),
    '--max-wait rejects a value that overflows int');
+ok(log_tail_has(qr/--max-wait value is out of range/, $ls_32929),
+   'rejected for the expected reason: --max-wait value is out of range');
 
+my $ls_33405 = log_size();
 ok(!system_maybe($SCS_BIN,
       '--bidirectional',
       '--pgdata',            $intcheck_datadir,
@@ -635,7 +724,10 @@ ok(!system_maybe($SCS_BIN,
       '--subscriber-dsn',    $n3_dsn,
       '--stall-timeout',     'abc'),
    '--stall-timeout rejects a non-numeric value');
+ok(log_tail_has(qr/--stall-timeout requires an integer value/, $ls_33405),
+   'rejected for the expected reason: --stall-timeout requires an integer valu');
 
+my $ls_33889 = log_size();
 ok(!system_maybe($SCS_BIN,
       '--pgdata',            $intcheck_datadir,
       '--subscriber-name',   'n3',
@@ -643,6 +735,8 @@ ok(!system_maybe($SCS_BIN,
       '--subscriber-dsn',    $n3_dsn,
       '--apply-delay',       '99999999999999999999'),
    '--apply-delay rejects a value that overflows int');
+ok(log_tail_has(qr/--apply-delay value is out of range/, $ls_33889),
+   'rejected for the expected reason: --apply-delay value is out of range');
 remove_tree($intcheck_datadir) if -d $intcheck_datadir;
 
 # =============================================================================
@@ -657,7 +751,9 @@ system_or_bail "$pg_bin/psql", '-p', $node_ports->[0], '-d', 'pr3_other_db', '-c
     "SELECT spock.node_create('pr3_other_node', 'dbname=pr3_other_db')";
 
 my $otherdb_datadir = '/tmp/tmp_spock_node_2_datadir_bidir_pr3_otherdb';
+track_datadir($otherdb_datadir);
 remove_tree($otherdb_datadir) if -d $otherdb_datadir;
+my $ls_35292 = log_size();
 ok(!system_maybe($SCS_BIN,
       '--bidirectional',
       '--pgdata',            $otherdb_datadir,
@@ -665,6 +761,8 @@ ok(!system_maybe($SCS_BIN,
       '--provider-dsn',      $n1_dsn,
       '--subscriber-dsn',    $n3_dsn),
    '--bidirectional aborts when another database on the source has spock configured');
+ok(log_tail_has(qr/exactly one spock-configured database/, $ls_35292),
+   'rejected for the expected reason: exactly one spock-configured database');
 remove_tree($otherdb_datadir) if -d $otherdb_datadir;
 
 system_maybe "$pg_bin/psql", '-p', $node_ports->[0], '-d', 'pr3_other_db', '-c',
@@ -686,7 +784,9 @@ for (1 .. 15) {
 }
 
 my $mesh_datadir = '/tmp/tmp_spock_node_2_datadir_bidir_pr3_mesh';
+track_datadir($mesh_datadir);
 remove_tree($mesh_datadir) if -d $mesh_datadir;
+my $ls_36856 = log_size();
 ok(!system_maybe($SCS_BIN,
       '--bidirectional',
       '--pgdata',            $mesh_datadir,
@@ -694,6 +794,8 @@ ok(!system_maybe($SCS_BIN,
       '--provider-dsn',      $n1_dsn,
       '--subscriber-dsn',    $n3_dsn),
    '--bidirectional rejects a broken full-mesh topology (disabled subscription)');
+ok(log_tail_has(qr/no healthy \(status = 'replicating'\) subscription/, $ls_36856),
+   'rejected for the expected reason: no healthy (status = replicating) subscr');
 remove_tree($mesh_datadir) if -d $mesh_datadir;
 
 system_or_bail "$pg_bin/psql", '-q', '-p', $node_ports->[1], '-d', $dbname, '-c',
@@ -717,7 +819,9 @@ system_or_bail "$pg_bin/psql", '-q', '-p', $node_ports->[1], '-d', $dbname, '-c'
     "SELECT spock.repset_alter('default', replicate_truncate := false)";
 
 my $repset_mismatch_datadir = '/tmp/tmp_spock_node_2_datadir_bidir_pr3_repset_mismatch';
+track_datadir($repset_mismatch_datadir);
 remove_tree($repset_mismatch_datadir) if -d $repset_mismatch_datadir;
+my $ls_38641 = log_size();
 ok(!system_maybe($SCS_BIN,
       '--bidirectional',
       '--pgdata',            $repset_mismatch_datadir,
@@ -725,6 +829,8 @@ ok(!system_maybe($SCS_BIN,
       '--provider-dsn',      $n1_dsn,
       '--subscriber-dsn',    $n3_dsn),
    '--bidirectional rejects mismatched replication-set flags between source and peer');
+ok(log_tail_has(qr/replication set "default" differs between the source and peer/, $ls_38641),
+   'rejected for the expected reason: replication set "default" differs betwee');
 remove_tree($repset_mismatch_datadir) if -d $repset_mismatch_datadir;
 
 system_or_bail "$pg_bin/psql", '-q', '-p', $node_ports->[1], '-d', $dbname, '-c',
@@ -739,10 +845,12 @@ system_or_bail "$pg_bin/psql", '-q', '-p', $node_ports->[1], '-d', $dbname, '-c'
 # pg_basebackup runs.
 # =============================================================================
 my $failed_datadir = '/tmp/tmp_spock_node_2_datadir_bidir_pr3_failed';
+track_datadir($failed_datadir);
 my $pending_sidecar = "${failed_datadir}.spock_bidir_pending.json";
 remove_tree($failed_datadir) if -d $failed_datadir;
 unlink($pending_sidecar) if -f $pending_sidecar;
 
+my $ls_40159 = log_size();
 ok(!system_maybe($SCS_BIN,
       '--bidirectional',
       '--pgdata',            $failed_datadir,
@@ -752,6 +860,8 @@ ok(!system_maybe($SCS_BIN,
       '--postgresql-conf',   $n3_conf,
       '--extra-basebackup-args', '--waldir=/nonexistent_pr3_test_waldir_xyz'),
    'a broken --extra-basebackup-args makes the base backup fail');
+ok(log_tail_has(qr/pg_basebackup failed/, $ls_40159),
+   'rejected for the expected reason: pg_basebackup failed');
 
 ok(-f $pending_sidecar, 'pending-cleanup sidecar written before the failed backup');
 {
@@ -796,10 +906,12 @@ remove_tree($failed_datadir) if -d $failed_datadir;
 # deleting the only retry record.
 # =============================================================================
 my $retry_datadir = '/tmp/tmp_spock_node_2_datadir_bidir_pr3_retry';
+track_datadir($retry_datadir);
 my $retry_sidecar = "${retry_datadir}.spock_bidir_pending.json";
 remove_tree($retry_datadir) if -d $retry_datadir;
 unlink($retry_sidecar) if -f $retry_sidecar;
 
+my $ls_42626 = log_size();
 ok(!system_maybe($SCS_BIN,
       '--bidirectional',
       '--pgdata',            $retry_datadir,
@@ -809,17 +921,22 @@ ok(!system_maybe($SCS_BIN,
       '--postgresql-conf',   $n3_conf,
       '--extra-basebackup-args', '--waldir=/nonexistent_pr3_test_waldir_retry'),
    'a broken backup orphans a slot for the retry-cleanup test');
+ok(log_tail_has(qr/pg_basebackup failed/, $ls_42626),
+   'rejected for the expected reason: pg_basebackup failed');
 ok(-f $retry_sidecar, 'pending sidecar written for the retry-cleanup test');
 
 my $n1_datadir = $config->{node_datadirs}->[0];
 system_or_bail "$pg_bin/pg_ctl", 'stop', '-D', $n1_datadir, '-m', 'fast';
 
+my $ls_43363 = log_size();
 ok(!system_maybe($SCS_BIN,
       '--bidirectional',
       '--cleanup',
       '--force',
       '--pgdata', $retry_datadir),
    '--cleanup exits non-zero when the source is unreachable');
+ok(log_tail_has(qr/cannot connect to source node/, $ls_43363),
+   'rejected for the expected reason: cannot connect to source node');
 ok(-f $retry_sidecar,
    'pending sidecar retained after an incomplete cleanup (retryable)');
 
@@ -889,11 +1006,12 @@ ok(!-e '/tmp/tmp_spock_048_does_not_exist', 'nothing was created');
 # =============================================================================
 # TEST: the sidecar is the only record of the source slot, so its location is
 # checked before the slot is created: a --pgdata whose parent directory does
-# not exist (or a trailing slash naming a missing directory) is rejected
+# not exist is rejected
 # without leaving a slot on the source.
 # =============================================================================
-for my $bad ('/tmp/tmp_spock_048_missing_parent/sub/n3',
-             '/tmp/tmp_spock_048_missing_dir/') {
+# (A trailing slash is dropped from --pgdata, so a missing directory named
+# with one is an ordinary new directory, not an unwritable sidecar location.)
+for my $bad ('/tmp/tmp_spock_048_missing_parent/sub/n3') {
     for (1 .. 15) {
         my $lag = scalar_query(1,
             "SELECT COUNT(*) FROM pg_replication_slots" .

@@ -59,7 +59,31 @@ find_other_exec_version(const char *argv0, const char *target,
 			 "/%s%s", target, EXE);
 
 	/* And request the version from the program */
+#ifndef WIN32
+	{
+		/* quote retpath as one shell word, whatever characters it holds */
+		size_t		n = 0;
+		const char *q;
+
+		cmd[n++] = '\'';
+		for (q = retpath; *q && n < sizeof(cmd) - 16; q++)
+		{
+			if (*q == '\'')
+			{
+				cmd[n++] = '\'';
+				cmd[n++] = '\\';
+				cmd[n++] = '\'';
+				cmd[n++] = '\'';
+			}
+			else
+				cmd[n++] = *q;
+		}
+		cmd[n] = '\0';
+		strlcat(cmd, "' --version", sizeof(cmd));
+	}
+#else
 	snprintf(cmd, sizeof(cmd), "\"%s\" --version", retpath);
+#endif
 
 	if ((output = popen(cmd, "r")) == NULL)
 	{

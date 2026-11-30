@@ -27,7 +27,8 @@ use POSIX qw(WNOHANG);
 use lib '.';
 use SpockTest qw(create_cluster destroy_cluster system_or_bail
                  get_test_config scalar_query wait_for_pg_ready
-                 output_plugin_libraries_conf);
+                 output_plugin_libraries_conf
+                 track_child track_datadir);
 
 my $SCS_BIN;
 for my $dir (split(':', $ENV{PATH} // '')) {
@@ -57,6 +58,7 @@ my $n1_dsn = "host=$host port=$n1_port dbname=$dbname"
 
 my $n2_port    = $n1_port + 1;
 my $n2_datadir = '/tmp/tmp_spock_node_1_datadir_083_enable_order';
+track_datadir($n2_datadir);
 my $n2_dsn     = "host=$host port=$n2_port dbname=$dbname"
                . " user=$db_user password=$db_password";
 remove_tree($n2_datadir) if -d $n2_datadir;
@@ -152,6 +154,41 @@ system_or_bail "$pg_bin/psql", '-q', '-p', $n1_port, '-d', $dbname, '-c',
 }
 system_or_bail "$pg_bin/psql", '-q', '-p', $n1_port, '-d', $dbname, '-c',
     'DROP VIEW v083';
+
+# The clone of a source with an enabled native subscription would start
+# consuming from that subscription's upstream once promoted.  The plain path
+# must refuse it, as --bidirectional does, before it creates a slot.
+{
+    system_or_bail "$pg_bin/psql", '-q', '-p', $n1_port, '-d', $dbname, '-c',
+        'CREATE PUBLICATION p083';
+    system_or_bail "$pg_bin/psql", '-q', '-p', $n1_port, '-d', $dbname, '-c',
+        "SELECT pg_create_logical_replication_slot('native083', 'pgoutput')";
+    system_or_bail "$pg_bin/psql", '-q', '-p', $n1_port, '-d', $dbname, '-c',
+        "CREATE SUBSCRIPTION s083 CONNECTION '$n1_dsn' PUBLICATION p083 "
+        . "WITH (create_slot = false, slot_name = 'native083', copy_data = false)";
+
+    my ($rc, $out) = run_scs();
+    isnt($rc, 0, 'an enabled native subscription on the provider makes the utility fail');
+    like($out, qr/no enabled native \(non-spock\) logical subscriptions.*s083/s,
+         'the native subscription is named');
+    is(provider_slots(), '0', 'the failed run left no slot on the provider');
+    remove_tree($n2_datadir) if -d $n2_datadir;
+
+    system_or_bail "$pg_bin/psql", '-q', '-p', $n1_port, '-d', $dbname, '-c',
+        'ALTER SUBSCRIPTION s083 DISABLE';
+    system_or_bail "$pg_bin/psql", '-q', '-p', $n1_port, '-d', $dbname, '-c',
+        'ALTER SUBSCRIPTION s083 SET (slot_name = NONE)';
+    system_or_bail "$pg_bin/psql", '-q', '-p', $n1_port, '-d', $dbname, '-c',
+        'DROP SUBSCRIPTION s083';
+    for (1 .. 20) {
+        last if system("$pg_bin/psql -q -X -p $n1_port -d $dbname -c "
+                       . "\"SELECT pg_drop_replication_slot('native083')\" "
+                       . ">/dev/null 2>&1") == 0;
+        sleep(1);
+    }
+    system_or_bail "$pg_bin/psql", '-q', '-p', $n1_port, '-d', $dbname, '-c',
+        'DROP PUBLICATION p083';
+}
 
 # SIGTERM while the utility waits: it must clean up from the main flow,
 # drop the provider slot and stop the new node.
@@ -289,6 +326,107 @@ is(n2_query("SELECT count(*) FROM t083"), '101',
 
 system("$pg_bin/pg_ctl -D $n2_datadir -m fast stop >/dev/null 2>&1");
 remove_tree($n2_datadir);
+
+# A transaction prepared on the provider before the restore point and
+# committed after it must not leave a stale prepared copy on the clone: the
+# copy would hold locks the apply worker then blocks behind.  Also runs with a
+# --recovery-conf whose last line has no newline (the recovery target lines
+# are appended after it, and would otherwise be swallowed by its comment).
+{
+    my $n1_dd = $config->{node_datadirs}->[0];
+
+    for (1 .. 20) {
+        last if scalar_query(1, "SELECT count(*) FROM pg_replication_slots "
+                                . "WHERE plugin = 'spock_output' AND active") eq '0';
+        sleep(1);
+    }
+    system_or_bail "$pg_bin/psql", '-q', '-p', $n1_port, '-d', $dbname, '-c',
+        "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots "
+        . "WHERE plugin = 'spock_output'";
+    system_or_bail "$pg_bin/psql", '-q', '-p', $n1_port, '-d', $dbname, '-c',
+        'ALTER SYSTEM SET max_prepared_transactions = 5';
+    system_or_bail "$pg_bin/pg_ctl", 'restart', '-D', $n1_dd, '-m', 'fast', '-w',
+        '-l', "$log_dir/n1_083_restart.log";
+    ok(wait_for_pg_ready($host, $n1_port, $pg_bin, 30), 'provider restarted with prepared transactions enabled');
+
+    my $rconf = '/tmp/tmp_spock_node_1_recovery.conf.override_083';
+    open my $rf2, '>', $rconf or die $!;
+    print $rf2 "primary_conninfo = '$n1_dsn'\n# last line, no trailing newline";
+    close $rf2;
+
+    my $p2paused = "${n2_datadir}.spock_bidir_test_paused";
+    my $p2resume = "${n2_datadir}.spock_bidir_test_resume";
+    my $p2log    = "$log_dir/scs_prepared.log";
+    unlink($p2log, $p2paused, $p2resume);
+
+    my $p2pid = fork();
+    die "fork() failed: $!" unless defined $p2pid;
+    if ($p2pid == 0) {
+        open(my $fh, '>>', $p2log) or die $!;
+        open(STDOUT, '>&', $fh) or die $!;
+        open(STDERR, '>&', $fh) or die $!;
+        $ENV{SPOCK_CREATE_SUBSCRIBER_TEST_PAUSE_BEFORE} = 'restore_point';
+        exec($SCS_BIN, '-v',
+             '--pgdata',          $n2_datadir,
+             '--subscriber-name', 'n2',
+             '--provider-dsn',    $n1_dsn,
+             '--subscriber-dsn',  $n2_dsn,
+             '--postgresql-conf', $n2_conf,
+             '--recovery-conf',   $rconf) or POSIX::_exit(127);
+    }
+    track_child($p2pid);
+
+    my $p2reached = 0;
+    for (1 .. 180) {
+        if (-e $p2paused) { $p2reached = 1; last; }
+        last if waitpid($p2pid, WNOHANG) == $p2pid;
+        sleep(1);
+    }
+    ok($p2reached, 'utility reached the pause before the restore point')
+        or do { diag(`tail -30 $p2log`); done_testing(); exit 1; };
+
+    # Prepared after the slot exists and before the restore point; committed
+    # only after the clone is up.
+    system_or_bail "$pg_bin/psql", '-q', '-p', $n1_port, '-d', $dbname, '-c',
+        "BEGIN; INSERT INTO t083 VALUES (2000, 'prepared'); PREPARE TRANSACTION 'px083'";
+    is(scalar_query(1, "SELECT count(*) FROM pg_prepared_xacts"), '1',
+       'a transaction is prepared on the provider');
+
+    open(my $p2rf, '>', $p2resume) or die $!;
+    close($p2rf);
+
+    my $p2rc;
+    for (1 .. 180) {
+        my $r = waitpid($p2pid, WNOHANG);
+        if ($r == $p2pid) { $p2rc = $? >> 8; last; }
+        sleep(1);
+    }
+    is($p2rc, 0, 'utility finished (the recovery-conf without a final newline did not stop recovery)')
+        or diag(`tail -30 $p2log`);
+
+    open my $p2lf, '<', $p2log or die $!;
+    my $p2out = do { local $/; <$p2lf> };
+    close $p2lf;
+    like($p2out, qr/Rolling back prepared transaction 'px083' carried in the backup/,
+         'the prepared copy on the clone was rolled back');
+    is(n2_query("SELECT count(*) FROM pg_prepared_xacts"), '0',
+       'the clone holds no prepared transaction');
+
+    system_or_bail "$pg_bin/psql", '-q', '-p', $n1_port, '-d', $dbname, '-c',
+        "COMMIT PREPARED 'px083'";
+    my $got2 = '0';
+    for (1 .. 60) {
+        $got2 = n2_query("SELECT count(*) FROM t083 WHERE id = 2000");
+        last if $got2 eq '1';
+        sleep(1);
+    }
+    is($got2, '1', 'the transaction committed after the restore point reaches the clone by replication');
+
+    system("$pg_bin/pg_ctl -D $n2_datadir -m fast stop >/dev/null 2>&1");
+    remove_tree($n2_datadir);
+    unlink($rconf, $p2paused, $p2resume);
+}
+
 unlink($n2_conf);
 destroy_cluster('Destroy provider cluster');
 done_testing();

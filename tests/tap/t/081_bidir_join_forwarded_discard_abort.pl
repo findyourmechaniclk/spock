@@ -75,7 +75,8 @@ use lib '.';
 use SpockTest qw(create_cluster cross_wire destroy_cluster system_or_bail
                  command_ok system_maybe get_test_config scalar_query
                  wait_for_pg_ready wait_for_sub_status
-                 output_plugin_libraries_conf);
+                 output_plugin_libraries_conf
+                 track_child track_datadir);
 
 # =============================================================================
 # Locate spock_create_subscriber binary and check for injection_points
@@ -140,8 +141,10 @@ sub spawn_background {
         open(STDOUT, '>&', $fh) or die $!;
         open(STDERR, '>&', $fh) or die $!;
         close($fh);
-        exec(@cmd) or exit(127);
+        setpgrp(0, 0);    # own process group, so the END cleanup reaches pg_basebackup too
+        exec(@cmd) or POSIX::_exit(127);
     }
+    track_child($pid);
     return $pid;
 }
 
@@ -206,6 +209,7 @@ ok(wait_for_zero_lag(1, 60), 'replication drained before starting the join')
 # =============================================================================
 my $n3_port     = $node_ports->[1] + 1;
 my $n3_datadir  = '/tmp/tmp_spock_node_2_datadir_bidir_discard';
+track_datadir($n3_datadir);
 my $n3_pending  = "${n3_datadir}.spock_bidir_pending.json";
 my $n3_manifest = "$n3_datadir/spock_bidirectional_manifest.json";
 my $n3_pause_marker  = "${n3_datadir}.spock_bidir_test_paused";

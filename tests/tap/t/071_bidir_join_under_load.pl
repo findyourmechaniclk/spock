@@ -78,7 +78,8 @@ use lib '.';
 use SpockTest qw(create_cluster cross_wire destroy_cluster system_or_bail
                  command_ok system_maybe get_test_config scalar_query
                  psql_or_bail wait_for_pg_ready wait_for_sub_status
-                 output_plugin_libraries_conf);
+                 output_plugin_libraries_conf
+                 track_child track_datadir);
 
 # =============================================================================
 # Locate spock_create_subscriber binary
@@ -174,9 +175,27 @@ sub spawn_background {
         open(STDOUT, '>&', $fh) or die $!;
         open(STDERR, '>&', $fh) or die $!;
         close($fh);
-        exec(@cmd) or exit(127);
+        setpgrp(0, 0);    # own process group, so terminate_child() reaches pg_basebackup too
+        exec(@cmd) or POSIX::_exit(127);
     }
+    track_child($pid);
     return $pid;
+}
+
+# Stop a child started by spawn_background() and its own children (the
+# utility runs pg_basebackup and pg_ctl through system()): TERM the process
+# group, allow a grace period, then KILL it, and always reap.  A bare
+# waitpid() after TERM can block for as long as the backup takes to finish.
+sub terminate_child {
+    my ($pid) = @_;
+    kill('TERM', -$pid);
+    for (1 .. 30) {
+        return if waitpid($pid, WNOHANG) == $pid;
+        sleep(1);
+    }
+    diag("child $pid ignored SIGTERM for 30s; sending KILL to its process group");
+    kill('KILL', -$pid);
+    waitpid($pid, 0);
 }
 
 # Block (with a bound) until $pid exits; returns its exit code, or undef if
@@ -195,8 +214,22 @@ sub wait_for_pid {
 # run command drains in-flight queries and closes connections on SIGTERM,
 # then exits 0 (confirmed empirically: no forced-kill path needed here).
 sub stop_loadgen {
-    my ($pid) = @_;
+    my ($pid, $logfile) = @_;
     return unless defined $pid;
+
+    # run only ends on SIGTERM, so one that has already exited stopped early
+    # (bad arguments, lost connection) and the join ran against idle data.
+    if (waitpid($pid, WNOHANG) == $pid) {
+        fail("the workload was still running when the join finished "
+             . "(it exited with " . ($? >> 8) . ")");
+        if (defined $logfile && open(my $lfh, '<', $logfile)) {
+            local $/;
+            diag("workload log $logfile:\n" . (<$lfh> // ''));
+            close($lfh);
+        }
+        return;
+    }
+    pass("the workload was still running when the join finished");
     kill('TERM', $pid);
     my $rc = wait_for_pid($pid, 30);
     unless (defined $rc) {
@@ -355,6 +388,7 @@ ok(wait_for_zero_lag(1, 60), 'replication drained before starting scenario 1')
 # =============================================================================
 my $n3_port     = $node_ports->[1] + 1;
 my $n3_datadir  = '/tmp/tmp_spock_node_2_datadir_bidir_load_s1';
+track_datadir($n3_datadir);
 my $n3_pending  = "${n3_datadir}.spock_bidir_pending.json";
 my $n3_manifest = "$n3_datadir/spock_bidirectional_manifest.json";
 my $n3_dsn      = "host=$host port=$n3_port dbname=$dbname"
@@ -421,8 +455,7 @@ my $loadgen_pid = spawn_background($loadgen_run_log_1,
 my $scs_rc_1 = wait_for_pid($scs_pid, 780);
 unless (defined $scs_rc_1) {
     diag("spock_create_subscriber (scenario 1) did not exit within 780s; killing it");
-    kill('TERM', $scs_pid);
-    waitpid($scs_pid, 0);
+    terminate_child($scs_pid);
     $scs_rc_1 = -1;
 }
 is($scs_rc_1, 0, "--bidirectional (under $load_level load) exits 0")
@@ -450,7 +483,7 @@ is($readonly, 'off', 'spock.readonly is lifted on n3');
 # order_line sees the heaviest per-transaction churn (new_order inserts
 # several rows per order), so it is used as the drain signal for the
 # whole batch on each node.
-stop_loadgen($loadgen_pid);
+stop_loadgen($loadgen_pid, $loadgen_run_log_1);
 
 diag('replication did not fully drain to n3 within 120s after stopping the load generator')
     unless wait_for_table_drain(1, 3, 'order_line');
@@ -549,8 +582,7 @@ my $loadgen_pid_2 = spawn_background($loadgen_run_log_2,
 my $scs_rc_2 = wait_for_pid($scs_pid_2, 120);
 unless (defined $scs_rc_2) {
     diag("spock_create_subscriber (scenario 2) did not exit within 120s; killing it");
-    kill('TERM', $scs_pid_2);
-    waitpid($scs_pid_2, 0);
+    terminate_child($scs_pid_2);
     $scs_rc_2 = -1;
 }
 isnt($scs_rc_2, 0,
@@ -568,7 +600,7 @@ command_ok(
     '--cleanup --force recovers the orphaned slot while n1 is under load'
 );
 
-stop_loadgen($loadgen_pid_2);
+stop_loadgen($loadgen_pid_2, $loadgen_run_log_2);
 
 my $slot_after_cleanup = scalar_query(1,
     "SELECT COUNT(*) FROM pg_replication_slots WHERE slot_name LIKE 'spk_%n3%'");
@@ -723,8 +755,7 @@ for (1 .. 780) {
 }
 unless (defined $scs_rc_3) {
     diag("spock_create_subscriber (scenario 3) did not exit within 780s; killing it");
-    kill('TERM', $scs_pid_3);
-    waitpid($scs_pid_3, 0);
+    terminate_child($scs_pid_3);
     $scs_rc_3 = -1;
 }
 is($scs_rc_3, 0,
@@ -743,7 +774,7 @@ ok($scenario3_elapsed >= $apply_delay_seconds,
    "scenario 3 took at least ${apply_delay_seconds}s (${scenario3_elapsed}s elapsed), " .
    "confirming the injected apply_delay actually took effect");
 
-stop_loadgen($loadgen_pid_3);
+stop_loadgen($loadgen_pid_3, $loadgen_run_log_3);
 
 diag('replication did not fully drain to n3 within 120s after stopping the load generator')
     unless wait_for_table_drain(1, 3, 'order_line');

@@ -248,6 +248,7 @@ my $real_extversion = scalar_query(1, "SELECT extversion FROM pg_extension WHERE
 system_or_bail "$pg_bin/psql", '-p', $node_ports->[0], '-d', $dbname, '-c',
     "UPDATE pg_extension SET extversion = '5.0.11' WHERE extname = 'spock'";
 my $dir4a = fresh_datadir();
+my $ls_11881 = log_size();
 ok(!system_maybe($SCS_BIN,
       '--bidirectional',
       '--pgdata',            $dir4a,
@@ -255,6 +256,8 @@ ok(!system_maybe($SCS_BIN,
       '--provider-dsn',      $n1_dsn,
       '--subscriber-dsn',    "host=$host port=" . ($node_ports->[1] + 103) . " dbname=$dbname"),
    '--bidirectional rejects a too-old Spock version on the source');
+ok(log_tail_has(qr/Spock version 5\.0\.11 on "source" is too old/, $ls_11881),
+   "--bidirectional rejects a too-old Spock version on the source: rejected for the expected reason");
 remove_tree($dir4a) if -d $dir4a;
 system_or_bail "$pg_bin/psql", '-p', $node_ports->[0], '-d', $dbname, '-c',
     "UPDATE pg_extension SET extversion = '$real_extversion' WHERE extname = 'spock'";
@@ -262,6 +265,7 @@ system_or_bail "$pg_bin/psql", '-p', $node_ports->[0], '-d', $dbname, '-c',
 system_or_bail "$pg_bin/psql", '-p', $node_ports->[1], '-d', $dbname, '-c',
     "UPDATE pg_extension SET extversion = '5.0.11' WHERE extname = 'spock'";
 my $dir4b = fresh_datadir();
+my $ls_12798 = log_size();
 ok(!system_maybe($SCS_BIN,
       '--bidirectional',
       '--pgdata',            $dir4b,
@@ -269,6 +273,8 @@ ok(!system_maybe($SCS_BIN,
       '--provider-dsn',      $n1_dsn,
       '--subscriber-dsn',    "host=$host port=" . ($node_ports->[1] + 104) . " dbname=$dbname"),
    '--bidirectional rejects a too-old Spock version on a peer');
+ok(log_tail_has(qr/no healthy \(status = 'replicating'\) subscription from "n2"/, $ls_12798),
+   "a peer reporting a too-old version is rejected (by the mesh health check, which runs before the peer version check and which the faked version already trips)");
 remove_tree($dir4b) if -d $dir4b;
 system_or_bail "$pg_bin/psql", '-p', $node_ports->[1], '-d', $dbname, '-c',
     "UPDATE pg_extension SET extversion = '$real_extversion' WHERE extname = 'spock'";
@@ -343,6 +349,7 @@ system_or_bail "$pg_bin/psql", '-q', '-p', $node_ports->[1], '-d', $dbname, '-c'
     "SELECT spock.repset_add_table('default', 'pn_extra_tbl', synchronize_data := false)";
 
 my $dir6a = fresh_datadir();
+my $ls_17390 = log_size();
 ok(!system_maybe($SCS_BIN,
       '--bidirectional',
       '--pgdata',            $dir6a,
@@ -350,6 +357,8 @@ ok(!system_maybe($SCS_BIN,
       '--provider-dsn',      $n1_dsn,
       '--subscriber-dsn',    "host=$host port=" . ($node_ports->[1] + 106) . " dbname=$dbname"),
    '--bidirectional rejects a repset table-membership mismatch');
+ok(log_tail_has(qr/replication set "default" differs between the source and peer "n2"/, $ls_17390),
+   "--bidirectional rejects a repset table-membership mismatch: rejected for the expected reason");
 remove_tree($dir6a) if -d $dir6a;
 
 system_or_bail "$pg_bin/psql", '-q', '-p', $node_ports->[1], '-d', $dbname, '-c',
@@ -387,6 +396,7 @@ system_or_bail "$pg_bin/psql", '-q', '-p', $node_ports->[1], '-d', $dbname, '-c'
     "row_filter := 'id > 0')";
 
 my $dir6b = fresh_datadir();
+my $ls_19997 = log_size();
 ok(!system_maybe($SCS_BIN,
       '--bidirectional',
       '--pgdata',            $dir6b,
@@ -394,6 +404,8 @@ ok(!system_maybe($SCS_BIN,
       '--provider-dsn',      $n1_dsn,
       '--subscriber-dsn',    "host=$host port=" . ($node_ports->[1] + 107) . " dbname=$dbname"),
    '--bidirectional rejects a repset row_filter mismatch');
+ok(log_tail_has(qr/replication set "default" differs between the source and peer "n2"/, $ls_19997),
+   "--bidirectional rejects a repset row_filter mismatch: rejected for the expected reason");
 remove_tree($dir6b) if -d $dir6b;
 
 system_or_bail "$pg_bin/psql", '-p', $node_ports->[0], '-d', $dbname, '-c',
@@ -412,6 +424,7 @@ system_or_bail "$pg_bin/psql", '-q', '-p', $node_ports->[1], '-d', $dbname, '-c'
     "SELECT spock.repset_add_seq('default', 'pn_extra_seq')";
 
 my $dir6c = fresh_datadir();
+my $ls_21267 = log_size();
 ok(!system_maybe($SCS_BIN,
       '--bidirectional',
       '--pgdata',            $dir6c,
@@ -419,6 +432,8 @@ ok(!system_maybe($SCS_BIN,
       '--provider-dsn',      $n1_dsn,
       '--subscriber-dsn',    "host=$host port=" . ($node_ports->[1] + 108) . " dbname=$dbname"),
    '--bidirectional rejects a repset sequence-membership mismatch');
+ok(log_tail_has(qr/replication set "default" differs between the source and peer "n2"/, $ls_21267),
+   "--bidirectional rejects a repset sequence-membership mismatch: rejected for the expected reason");
 remove_tree($dir6c) if -d $dir6c;
 
 system_or_bail "$pg_bin/psql", '-q', '-p', $node_ports->[1], '-d', $dbname, '-c',

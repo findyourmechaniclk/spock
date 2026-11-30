@@ -45,7 +45,8 @@ use lib '.';
 use SpockTest qw(create_cluster cross_wire destroy_cluster system_or_bail
                  command_ok system_maybe get_test_config scalar_query
                  psql_or_bail wait_for_pg_ready wait_for_sub_status
-                 output_plugin_libraries_conf);
+                 output_plugin_libraries_conf
+                 track_child track_datadir);
 
 # =============================================================================
 # Locate spock_create_subscriber binary
@@ -91,9 +92,27 @@ sub spawn_background {
         open(STDOUT, '>&', $fh) or die $!;
         open(STDERR, '>&', $fh) or die $!;
         close($fh);
-        exec(@cmd) or exit(127);
+        setpgrp(0, 0);    # own process group, so terminate_child() reaches pg_basebackup too
+        exec(@cmd) or POSIX::_exit(127);
     }
+    track_child($pid);
     return $pid;
+}
+
+# Stop a child started by spawn_background() and its own children (the
+# utility runs pg_basebackup and pg_ctl through system()): TERM the process
+# group, allow a grace period, then KILL it, and always reap.  A bare
+# waitpid() after TERM can block for as long as the backup takes to finish.
+sub terminate_child {
+    my ($pid) = @_;
+    kill('TERM', -$pid);
+    for (1 .. 30) {
+        return if waitpid($pid, WNOHANG) == $pid;
+        sleep(1);
+    }
+    diag("child $pid ignored SIGTERM for 30s; sending KILL to its process group");
+    kill('KILL', -$pid);
+    waitpid($pid, 0);
 }
 
 sub wait_for_pid {
@@ -174,6 +193,7 @@ ok(wait_for_zero_lag(1, 60), 'replication drained before starting the join')
 # =============================================================================
 my $n3_port     = $node_ports->[1] + 1;
 my $n3_datadir  = '/tmp/tmp_spock_node_2_datadir_bidir_unbounded_wal';
+track_datadir($n3_datadir);
 my $n3_pending  = "${n3_datadir}.spock_bidir_pending.json";
 my $n3_manifest = "$n3_datadir/spock_bidirectional_manifest.json";
 my $n3_dsn      = "host=$host port=$n3_port dbname=$dbname"
@@ -234,9 +254,19 @@ my $writer_pid = spawn_background("$log_dir/peer_wal_writer.log",
 # or the window already closed.
 my $max_retained_bytes = 0;
 my $samples = 0;
+my $join_deadline = time() + 1800;    # the utility's own --max-wait does not bound this loop
+my $timed_out = 0;
 for (;;) {
     my $r = waitpid($scs_pid, WNOHANG);
     last if $r == $scs_pid;
+
+    if (time() > $join_deadline) {
+        # Unresponsive utility: stop it and its children and reap it; the
+        # assertions and cleanup below report the failure.
+        $timed_out = 1;
+        terminate_child($scs_pid);
+        last;
+    }
 
     my $retained = scalar_query(2,
         "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn) " .
@@ -247,7 +277,7 @@ for (;;) {
     }
     sleep(1);
 }
-my $scs_rc = ($? >> 8);
+my $scs_rc = $timed_out ? 'timed out' : ($? >> 8);
 
 diag("sampled the peer slot's retained WAL $samples time(s); " .
      "max observed: $max_retained_bytes byte(s)");
@@ -287,8 +317,7 @@ for (1 .. 30) {
     last if defined $still_running && $still_running eq '0';
     sleep(1);
 }
-kill('TERM', $writer_pid);
-waitpid($writer_pid, 0);
+terminate_child($writer_pid);
 
 my $count_n2 = scalar_query(2, "SELECT COUNT(*) FROM peer_wal_tbl");
 my $count_n3 = '-1';
@@ -300,9 +329,11 @@ for (1 .. 60) {
 is($count_n3, $count_n2,
    'n3 eventually receives every row despite the unbounded retention window');
 
-my $slot_gone = scalar_query(2,
+# n3 keeps its direct subscription to n2, so the peer slot the join created
+# must still exist once the join is over.
+my $peer_slot = scalar_query(2,
     "SELECT COUNT(*) FROM pg_replication_slots WHERE slot_name = '$n2_peer_slot_name'");
-ok($slot_gone >= 0, 'peer slot query still succeeds after cutover (informational)');
+is($peer_slot, '1', "n3's direct slot on n2 ($n2_peer_slot_name) exists after cutover");
 
 command_ok(
     [ $SCS_BIN, '--bidirectional', '--cleanup', '--force', '--pgdata', $n3_datadir ],
